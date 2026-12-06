@@ -97,7 +97,7 @@ pub struct Credential {
     /// Prepended to the secret, e.g. "Bearer ".
     #[serde(default)]
     pub prefix: String,
-    /// `env:NAME` or `keychain:service`, resolved on the host.
+    /// `env:NAME`, `keychain:service` or `op://Vault/Item/field` (1Password), resolved on the host.
     pub source: String,
     /// Guest env var set to a dummy value so SDKs start.
     pub placeholder_env: Option<String>,
@@ -148,10 +148,10 @@ impl Config {
             return bad(format!("name {:?} must be [A-Za-z0-9_-]+", self.name));
         }
         for c in &self.credentials {
-            let ok = c.source.strip_prefix("env:").or_else(|| c.source.strip_prefix("keychain:"));
+            let ok = ["env:", "keychain:", "op://"].iter().find_map(|p| c.source.strip_prefix(p));
             if ok.is_none_or(str::is_empty) {
                 return bad(format!(
-                    "credential for {}: source must be `env:NAME` or `keychain:service` (inline secrets are not allowed)",
+                    "credential for {}: source must be `env:NAME`, `keychain:service` or `op://Vault/Item/field` (inline secrets are not allowed)",
                     c.host
                 ));
             }
@@ -231,6 +231,16 @@ url='https://github.com/o/r.git'"
             "{BASE}[network]\nallow=['a.com']\n[[credentials]]\nhost='a.com'\nheader='h'\nsource='sk-live-123'"
         ));
         assert!(e.is_err());
+    }
+
+    #[test]
+    fn accepts_op_reference_and_rejects_empty_or_unknown_scheme() {
+        let with = |src: &str| {
+            Config::parse(&format!("{BASE}[network]\nallow=['a.com']\n[[credentials]]\nhost='a.com'\nheader='h'\nsource='{src}'"))
+        };
+        assert!(with("op://Vault/Item/field").is_ok());
+        assert!(with("op://").is_err());
+        assert!(with("vault://Vault/Item/field").is_err());
     }
 
     #[test]

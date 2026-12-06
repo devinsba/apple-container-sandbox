@@ -121,10 +121,27 @@ fn resolve_secret(source: &str) -> Result<String> {
     if let Some(var) = source.strip_prefix("env:") {
         return std::env::var(var).map_err(|_| anyhow::anyhow!("env var {var} is not set"));
     }
+    if source.starts_with("op://") {
+        return op_read("op", source);
+    }
     let svc = source.strip_prefix("keychain:").ok_or_else(|| anyhow::anyhow!("bad source {source}"))?;
     let out = std::process::Command::new("security").args(["find-generic-password", "-s", svc, "-w"]).output()?;
     anyhow::ensure!(out.status.success(), "keychain item {svc} not found");
     Ok(String::from_utf8(out.stdout)?.trim_end().to_string())
+}
+
+/// Reads a 1Password reference with the user's existing `op` sign-in.
+fn op_read(program: &str, reference: &str) -> Result<String> {
+    let out = std::process::Command::new(program)
+        .args(["read", "--no-newline", reference])
+        .output()
+        .map_err(|e| anyhow::anyhow!("cannot run `{program}` for {reference}: {e} (is the 1Password CLI installed?)"))?;
+    anyhow::ensure!(
+        out.status.success(),
+        "`op read {reference}` failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8(out.stdout)?)
 }
 
 /// Builds the policy and resolves every credential reference on the host, once each.
@@ -182,6 +199,27 @@ mod tests {
         let (_, ph) = build_policy(&cfg(true), |_| { calls += 1; Ok("sekret".into()) }, |m| warns.push(m)).unwrap();
         assert_eq!((calls, ph), (1, vec!["P".to_string()]));
         assert!(warns.is_empty());
+    }
+
+    fn fake_op(body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let p = std::env::temp_dir().join(format!("fake-op-{}-{n}", std::process::id()));
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn op_read_success_failure_and_missing_binary() {
+        let ok = fake_op(r#"[ "$1" = read ] && printf 's3cret'"#);
+        assert_eq!(op_read(&ok, "op://V/I/f").unwrap(), "s3cret");
+        let bad = fake_op("echo 'item not found' >&2; exit 1");
+        let e = op_read(&bad, "op://V/I/f").unwrap_err().to_string();
+        assert!(e.contains("item not found") && e.contains("op://V/I/f"));
+        let e = op_read("/nonexistent/op", "op://V/I/f").unwrap_err().to_string();
+        assert!(e.contains("cannot run"));
     }
 
     #[test]

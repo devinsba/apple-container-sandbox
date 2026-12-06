@@ -55,7 +55,7 @@ The fake value a Guest sees in place of a real secret.
 _Avoid_: Dummy key, mock token
 
 **Secret source**:
-Where the Host reads a real secret from: an environment variable or the macOS keychain.
+Where the Host reads a real secret from: an environment variable, the macOS keychain or 1Password (an `op://` reference, read with `op read`).
 _Avoid_: Vault, secret store
 
 ## Persistence and access
