@@ -1,0 +1,3 @@
+# Real secrets never enter a Sandbox
+
+A Guest only ever holds Placeholders. The Proxy attaches the real secret to requests for allowlisted endpoints, and clients must authenticate to the Proxy so another VM cannot borrow a Sandbox's Credentials. We rejected passing secrets in as environment variables, even short-lived ones, because anything running in the Guest (including an Agent that is prompt-injected) could read and exfiltrate them. Consequence: only endpoints with a Credential or a Block rule have their TLS intercepted (the Proxy CA is installed in the Guest); everything else is tunnelled untouched.
