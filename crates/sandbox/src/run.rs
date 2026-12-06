@@ -119,16 +119,25 @@ pub fn container_args(c: &Config, net: &str, proxy_url: &str, sandbox_dir: &Path
 }
 
 /// The `container` commands `run` would execute (placeholders for the gateway address and token).
-pub fn dry_run(config: &Path) -> Result<String> {
+pub fn dry_run(config: &Path, tty: bool) -> Result<String> {
     let c = Config::load(config)?;
     let net = c.network.attach.clone().unwrap_or_else(|| format!("sandbox-{}", c.name));
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let url = format!("http://sandbox:{}@<gateway>:<port>", random_token()?);
     Ok(format!("container network create --internal --subnet {} {net}\ncontainer {}", subnet(&c.name), container_args(&c, &net, &url, &state::dir(&c.name)?, tty).join(" ")))
 }
 
+/// Resolves on the first of SIGTERM (`sandbox stop`), SIGHUP (terminal closed) or SIGINT (Ctrl-C).
+fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (mut a, mut b, mut c) = (signal(SignalKind::terminate())?, signal(SignalKind::hangup())?, signal(SignalKind::interrupt())?);
+    Ok(async move {
+        tokio::select! { _ = a.recv() => {}, _ = b.recv() => {}, _ = c.recv() => {} }
+    })
+}
+
 /// Runs a sandbox until it exits; returns the guest command's exit code.
-pub async fn run(config: &Path) -> Result<i32> {
+/// `tty` gives the guest a terminal; the CLI passes whether its stdin is one.
+pub async fn run(config: &Path, tty: bool) -> Result<i32> {
     let c = Config::load(config)?;
     let sandbox_dir = state::dir(&c.name)?;
     let root = state::root()?;
@@ -148,7 +157,6 @@ pub async fn run(config: &Path) -> Result<i32> {
     let net = c.network.attach.clone().unwrap_or_else(|| format!("sandbox-{}", c.name));
     let owns_net = c.network.attach.is_none();
     let token = random_token()?;
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     // The bridge only exists while a container runs on the network, so the port is
     // fixed up front and the proxy binds once the VM is up.
     let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
@@ -190,15 +198,16 @@ pub async fn run(config: &Path) -> Result<i32> {
     let mut child = tokio::process::Command::from(container()).args(&args).spawn().context("running `container` (installed?)")?;
     // `container run -p` doesn't forward on an --internal network, so forward from the host ourselves.
     let fwd = tokio::spawn(forward_ports(c.name.clone(), c.publish.clone()));
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let term = shutdown_signal()?;
     let status = tokio::select! {
         s = child.wait() => Some(s?),
-        _ = term.recv() => None,
+        _ = term => None,
     };
     if status.is_none() {
         let _ = container().args(["stop", &format!("sandbox-{}", c.name)]).status();
         let _ = child.wait().await;
     }
+    // shortcut: whether `container run --rm` removes the container when this process is SIGKILLed is unverified.
     proxy.abort();
     fwd.abort();
     if owns_net {
@@ -257,6 +266,23 @@ pub fn template_list() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sighup_sigint_and_sigterm_trigger_teardown() {
+        for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+            let fut = shutdown_signal().unwrap();
+            // SAFETY: the handler is installed, so the signal is delivered to it instead of killing the test.
+            unsafe { libc::raise(sig) };
+            tokio::time::timeout(std::time::Duration::from_secs(2), fut).await.unwrap_or_else(|_| panic!("signal {sig} ignored"));
+        }
+    }
+
+    #[test]
+    fn tty_is_explicit() {
+        let c = Config::parse("name='t'\nimage='node'").unwrap();
+        let args = |tty| container_args(&c, "n", "http://p", Path::new("/h"), tty);
+        assert!(args(true).contains(&"-it".to_string()) && !args(false).contains(&"-it".to_string()));
+    }
 
     #[test]
     fn args_have_proxy_placeholder_and_no_real_secret() {
