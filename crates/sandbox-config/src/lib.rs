@@ -1,5 +1,5 @@
 //! `sandbox.toml` schema. Secrets are only ever *references* (`env:NAME`,
-//! `keychain:service`), so a config is safe to commit and share.
+//! `keychain:service`, `op://vault/item/field`), so a config is safe to commit and share.
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
 

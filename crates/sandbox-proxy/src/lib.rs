@@ -122,7 +122,7 @@ fn resolve_secret(source: &str) -> Result<String> {
         return std::env::var(var).map_err(|_| anyhow::anyhow!("env var {var} is not set"));
     }
     if source.starts_with("op://") {
-        return op_read("op", source);
+        return op_read("op", source, std::time::Duration::from_secs(60));
     }
     let svc = source.strip_prefix("keychain:").ok_or_else(|| anyhow::anyhow!("bad source {source}"))?;
     let out = std::process::Command::new("security").args(["find-generic-password", "-s", svc, "-w"]).output()?;
@@ -131,17 +131,39 @@ fn resolve_secret(source: &str) -> Result<String> {
 }
 
 /// Reads a 1Password reference with the user's existing `op` sign-in.
-fn op_read(program: &str, reference: &str) -> Result<String> {
-    let out = std::process::Command::new(program)
+/// Bounded wait so a stuck sign-in prompt cannot hang `sandbox run`; stderr is dropped
+/// (it may echo item contents) so errors carry only the exit status and the reference.
+fn op_read(program: &str, reference: &str, timeout: std::time::Duration) -> Result<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(program)
         .args(["read", "--no-newline", reference])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|e| anyhow::anyhow!("cannot run `{program}` for {reference}: {e} (is the 1Password CLI installed?)"))?;
-    anyhow::ensure!(
-        out.status.success(),
-        "`op read {reference}` failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    Ok(String::from_utf8(out.stdout)?)
+    let mut stdout = child.stdout.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).map(|_| buf)
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            // Reader is not joined: a grandchild could still hold the pipe open.
+            anyhow::bail!("`op read {reference}` timed out after {}s", timeout.as_secs_f32());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    anyhow::ensure!(status.success(), "`op read {reference}` failed ({status})");
+    let out = reader.join().map_err(|_| anyhow::anyhow!("reading op output panicked"))??;
+    Ok(String::from_utf8(out)?)
 }
 
 /// Builds the policy and resolves every credential reference on the host, once each.
@@ -214,12 +236,21 @@ mod tests {
     #[test]
     fn op_read_success_failure_and_missing_binary() {
         let ok = fake_op(r#"[ "$1" = read ] && printf 's3cret'"#);
-        assert_eq!(op_read(&ok, "op://V/I/f").unwrap(), "s3cret");
-        let bad = fake_op("echo 'item not found' >&2; exit 1");
-        let e = op_read(&bad, "op://V/I/f").unwrap_err().to_string();
-        assert!(e.contains("item not found") && e.contains("op://V/I/f"));
-        let e = op_read("/nonexistent/op", "op://V/I/f").unwrap_err().to_string();
+        let t = std::time::Duration::from_secs(10);
+        assert_eq!(op_read(&ok, "op://V/I/f", t).unwrap(), "s3cret");
+        let bad = fake_op("echo 'item not found s3cret' >&2; exit 1");
+        let e = op_read(&bad, "op://V/I/f", t).unwrap_err().to_string();
+        assert!(e.contains("exit") && e.contains("op://V/I/f") && !e.contains("s3cret"), "{e}");
+        let e = op_read("/nonexistent/op", "op://V/I/f", t).unwrap_err().to_string();
         assert!(e.contains("cannot run"));
+    }
+
+    #[test]
+    fn op_read_times_out_on_stuck_prompt() {
+        let slow = fake_op("sleep 30");
+        let start = std::time::Instant::now();
+        let e = op_read(&slow, "op://V/I/f", std::time::Duration::from_millis(300)).unwrap_err().to_string();
+        assert!(e.contains("timed out") && start.elapsed().as_secs() < 10, "{e}");
     }
 
     #[test]
