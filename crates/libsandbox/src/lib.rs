@@ -77,7 +77,7 @@ pub extern "C" fn sandbox_dry_run(config_path: *const c_char) -> *mut c_char {
     guard(std::ptr::null_mut(), || out_str(run::dry_run(str_arg(config_path)?.as_ref())?))
 }
 
-/// Validate a config file (parse, merge its kit, check credentials/allowlist rules).
+/// Validate a config file (parse, merge its template, check credentials/allowlist rules).
 #[no_mangle]
 pub extern "C" fn sandbox_config_check(config_path: *const c_char) -> c_int {
     guard(-1, || {
@@ -103,16 +103,16 @@ pub extern "C" fn sandbox_log_tail(name: *const c_char, lines: c_uint) -> *mut c
     guard(std::ptr::null_mut(), || out_str(state::log_tail(str_arg(name)?, lines as usize).join("\n")))
 }
 
-/// Kits as "name<TAB>image" lines.
+/// Templates as "name<TAB>image" lines.
 #[no_mangle]
-pub extern "C" fn sandbox_kit_list() -> *mut c_char {
-    guard(std::ptr::null_mut(), || out_str(run::kit_list()))
+pub extern "C" fn sandbox_template_list() -> *mut c_char {
+    guard(std::ptr::null_mut(), || out_str(run::template_list()))
 }
 
-/// Build one kit image, or all with "all".
+/// Build one template image, or all with "all".
 #[no_mangle]
-pub extern "C" fn sandbox_kit_build(name: *const c_char) -> c_int {
-    guard(-1, || run::kit_build(str_arg(name)?).map(|_| 0))
+pub extern "C" fn sandbox_template_build(name: *const c_char) -> c_int {
+    guard(-1, || run::template_build(str_arg(name)?).map(|_| 0))
 }
 
 /// Serve http://<name>.sandbox.svc/ in this process; blocks (and only returns on error).

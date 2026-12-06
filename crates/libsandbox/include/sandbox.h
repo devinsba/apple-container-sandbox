@@ -20,8 +20,8 @@ int   sandbox_config_check(const char *config_path);
 char *sandbox_ls(void);                              /* JSON array of running sandboxes */
 int   sandbox_stop(const char *name);
 char *sandbox_log_tail(const char *name, unsigned lines);
-char *sandbox_kit_list(void);                        /* "name\timage\n" lines */
-int   sandbox_kit_build(const char *name);           /* kit name or "all" */
+char *sandbox_template_list(void);                        /* "name\timage\n" lines */
+int   sandbox_template_build(const char *name);           /* template name or "all" */
 int   sandbox_gateway_serve(uint16_t port);          /* blocks */
 int   sandbox_gateway_install(void);                 /* launchd service + /etc/resolver */
 int   sandbox_gateway_uninstall(void);

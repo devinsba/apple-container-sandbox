@@ -6,10 +6,4 @@ publish = ["3100:3100"]
 [env]
 HOME = "/home/sandbox"
 [network]
-allow = ["openrouter.ai", "models.dev", "*.opencode.ai"]
-[[credentials]]
-host = "openrouter.ai"
-header = "authorization"
-prefix = "Bearer "
-source = "env:OPENROUTER_API_KEY"   # or keychain:openrouter
-placeholder_env = "OPENROUTER_API_KEY"
+allow = ["models.dev", "*.opencode.ai"]

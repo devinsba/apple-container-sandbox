@@ -1,0 +1,3 @@
+# Credentials are chosen per Sandbox, never by a Template
+
+Templates ship the tool and its non-secret defaults only: no Credentials and no provider endpoints on the Allowlist. Each Config declares which Credentials its Sandbox may use, so the user decides, for example, which Sandboxes can spend an Anthropic token and which only get OpenRouter. We first shipped a fixed split (only the claude Template with Anthropic, all others with OpenRouter), but that baked one person's setup into the Templates; a unit test now enforces that Templates carry neither. Consequence: a Config that selects a Template must also select its Credentials (snippets live in `examples/credentials/`), and without them the Proxy answers 403 to the provider.

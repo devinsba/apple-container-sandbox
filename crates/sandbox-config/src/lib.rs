@@ -6,8 +6,8 @@ use std::{collections::BTreeMap, path::Path};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Prebuilt kit (see `kits/`): its image and defaults are merged under this file.
-    pub kit: Option<String>,
+    /// Prebuilt template (see `templates/`): its image and defaults are merged under this file.
+    pub template: Option<String>,
     pub name: String,
     /// OCI image run inside the micro-VM.
     pub image: String,
@@ -37,36 +37,36 @@ pub struct Config {
     pub publish: Vec<String>,
 }
 
-pub struct Kit {
+pub struct Template {
     pub name: &'static str,
     /// Build context files (always includes `Dockerfile`).
     pub files: &'static [(&'static str, &'static str)],
 }
 
-macro_rules! kit {
+macro_rules! template {
     ($n:literal) => {
-        Kit {
+        Template {
             name: $n,
             files: &[
-                ("Dockerfile", include_str!(concat!("../../../kits/", $n, "/Dockerfile"))),
-                ("entrypoint.sh", include_str!(concat!("../../../kits/", $n, "/entrypoint.sh"))),
-                ("kit.toml", include_str!(concat!("../../../kits/", $n, "/kit.toml"))),
+                ("Dockerfile", include_str!(concat!("../../../templates/", $n, "/Dockerfile"))),
+                ("entrypoint.sh", include_str!(concat!("../../../templates/", $n, "/entrypoint.sh"))),
+                ("template.toml", include_str!(concat!("../../../templates/", $n, "/template.toml"))),
             ],
         }
     };
 }
 
-pub const KITS: &[Kit] = &[kit!("claude"), kit!("pi"), kit!("omp"), kit!("paseo"), kit!("openclaw"), kit!("hermes"), kit!("paperclip")];
+pub const TEMPLATES: &[Template] = &[template!("claude"), template!("pi"), template!("omp"), template!("paseo"), template!("openclaw"), template!("hermes"), template!("paperclip")];
 
-impl Kit {
-    pub fn get(name: &str) -> Option<&'static Kit> {
-        KITS.iter().find(|k| k.name == name)
+impl Template {
+    pub fn get(name: &str) -> Option<&'static Template> {
+        TEMPLATES.iter().find(|k| k.name == name)
     }
     pub fn defaults(&self) -> &'static str {
-        self.files.iter().find(|f| f.0 == "kit.toml").map_or("", |f| f.1)
+        self.files.iter().find(|f| f.0 == "template.toml").map_or("", |f| f.1)
     }
     pub fn image(&self) -> String {
-        format!("sandbox-kit-{}:latest", self.name)
+        format!("sandbox-template-{}:latest", self.name)
     }
 }
 
@@ -161,11 +161,11 @@ impl Config {
 
     pub fn parse(s: &str) -> Result<Self, Error> {
         let mut user: toml::Table = toml::from_str(s)?;
-        if let Some(toml::Value::String(k)) = user.get("kit").cloned() {
-            let kit = Kit::get(&k).ok_or_else(|| Error::Invalid(format!("unknown kit {k:?}")))?;
-            let mut base: toml::Table = toml::from_str(kit.defaults())?;
+        if let Some(toml::Value::String(k)) = user.get("template").cloned() {
+            let template = Template::get(&k).ok_or_else(|| Error::Invalid(format!("unknown template {k:?}")))?;
+            let mut base: toml::Table = toml::from_str(template.defaults())?;
             base.insert("name".into(), k.into());
-            base.insert("image".into(), kit.image().into());
+            base.insert("image".into(), template.image().into());
             merge(&mut base, user);
             user = base;
         }
@@ -219,32 +219,24 @@ impl Config {
 mod tests {
     use super::*;
 
-    /// Claude's token only ever goes to Anthropic; every other kit gets OpenRouter only.
+    /// Which credentials a sandbox may use is the user's choice, so no template may ship any (or allow a provider).
     #[test]
-    fn kits_keep_tokens_apart() {
-        for k in KITS {
-            let c = Config::parse(&format!("kit='{}'", k.name)).unwrap_or_else(|e| panic!("{}: {e}", k.name));
-            let hosts: Vec<_> = c.credentials.iter().map(|x| x.host.as_str()).collect();
-            let anthropic = |h: &str| h.contains("anthropic.com") || h.contains("claude.");
-            let all = c.network.allow.iter().chain(c.credentials.iter().map(|x| &x.host));
-            if k.name == "claude" {
-                assert!(hosts.iter().all(|h| *h == "api.anthropic.com") && !hosts.is_empty());
-                assert!(c.network.allow.iter().all(|h| !h.contains("openrouter")), "claude allows openrouter");
-            } else {
-                assert_eq!(hosts, ["openrouter.ai"], "{}", k.name);
-                assert!(all.clone().all(|h| !anthropic(h)), "{} allows an anthropic host", k.name);
-                assert!(c.env.keys().all(|e| !e.starts_with("ANTHROPIC") && !e.starts_with("CLAUDE")), "{}", k.name);
-            }
+    fn templates_ship_no_credentials_or_provider_hosts() {
+        for k in TEMPLATES {
+            let c = Config::parse(&format!("template='{}'", k.name)).unwrap_or_else(|e| panic!("{}: {e}", k.name));
+            assert!(c.credentials.is_empty(), "{} ships credentials", k.name);
+            assert!(c.network.allow.iter().all(|h| !h.contains("anthropic") && !h.contains("openrouter")), "{} allows a provider", k.name);
+            assert!(c.env.keys().all(|e| !e.starts_with("ANTHROPIC") && !e.starts_with("CLAUDE") && !e.starts_with("OPENROUTER")), "{}", k.name);
             assert!(!c.persist.is_empty(), "{} has no persisted state", k.name);
         }
     }
 
     #[test]
-    fn user_config_overrides_kit() {
-        let c = Config::parse("kit='pi'\nname='mine'\ncommand=['x']\n[network]\nallow=['example.com']").unwrap();
+    fn user_config_overrides_template() {
+        let c = Config::parse("template='pi'\nname='mine'\ncommand=['x']\n[network]\nallow=['example.com']").unwrap();
         assert_eq!(c.name, "mine");
         assert_eq!(c.command, ["x"]);
-        assert!(c.network.allow.contains(&"example.com".into()) && c.network.allow.contains(&"openrouter.ai".into()));
+        assert!(c.network.allow == ["example.com"]);
     }
 
     const BASE: &str = "name='a'\nimage='alpine'\n";

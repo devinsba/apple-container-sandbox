@@ -250,23 +250,23 @@ async fn forward_ports(name: String, publish: Vec<String>) {
     }
 }
 
-pub fn kit_list() -> String {
-    sandbox_config::KITS.iter().map(|k| format!("{}\t{}\n", k.name, k.image())).collect()
+pub fn template_list() -> String {
+    sandbox_config::TEMPLATES.iter().map(|k| format!("{}\t{}\n", k.name, k.image())).collect()
 }
 
-/// Builds kit images with plain `container build` (host network, no secrets involved).
-pub fn kit_build(which: &str) -> Result<()> {
-    let kits: Vec<_> = sandbox_config::KITS.iter().filter(|k| which == "all" || k.name == which).collect();
-    anyhow::ensure!(!kits.is_empty(), "unknown kit {which}; see `sandbox kit list`");
-    for k in kits {
-        let dir = std::env::temp_dir().join(format!("sandbox-kit-{}-{}", k.name, std::process::id()));
+/// Builds template images with plain `container build` (host network, no secrets involved).
+pub fn template_build(which: &str) -> Result<()> {
+    let templates: Vec<_> = sandbox_config::TEMPLATES.iter().filter(|k| which == "all" || k.name == which).collect();
+    anyhow::ensure!(!templates.is_empty(), "unknown template {which}; see `sandbox template list`");
+    for k in templates {
+        let dir = std::env::temp_dir().join(format!("sandbox-template-{}-{}", k.name, std::process::id()));
         fs::create_dir_all(&dir)?;
         for (f, body) in k.files {
             fs::write(dir.join(f), body)?;
         }
         let st = container().args(["build", "-t", &k.image()]).arg(&dir).status()?;
         fs::remove_dir_all(&dir)?;
-        anyhow::ensure!(st.success(), "building kit {} failed", k.name);
+        anyhow::ensure!(st.success(), "building template {} failed", k.name);
     }
     Ok(())
 }

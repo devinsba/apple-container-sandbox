@@ -7,23 +7,26 @@ Real API keys never enter the VM: a host-side proxy injects them per destination
 - `crates/sandbox-proxy` – deny-by-default allowlist, block rules (host/method/path), credential injection via local MITM CA.
 - `crates/sandbox` – the `sandbox` CLI + TUI: `sandbox run -f sandbox.toml [--dry-run]`, `sandbox ls`, `sandbox stop NAME`, `sandbox tui`.
 
-## Kits (prebuilt agent sandboxes)
-`sandbox kit list` / `sandbox kit build all|<name>` build OCI images from `kits/<name>/` (pinned tool versions; build has host network, no secrets).
-A sandbox file then only needs:
+## Templates (prebuilt agent sandboxes)
+`sandbox template list` / `sandbox template build all|<name>` build OCI images from `templates/<name>/` (pinned tool versions; build has host network, no secrets).
+A sandbox file picks a template and the credentials *you* want that sandbox to have:
 ```toml
-kit = "pi"          # claude | pi | omp | paseo | openclaw | hermes | paperclip
+template = "pi"          # claude | pi | omp | paseo | openclaw | hermes | paperclip
+name = "my-pi"
+# + the contents of examples/credentials/openrouter.toml (or anthropic.toml, or your own [[credentials]])
 ```
-Anything else in the file overrides the kit (tables merge, `network.allow`/`credentials`/`repos` append, `command` replaces).
+Anything else in the file overrides the template (tables merge, `network.allow`/`credentials`/`repos` append, `command` replaces).
 
-| kit | runs | token |
+| template | runs | model/provider it is set up for |
 |---|---|---|
-| claude | Claude Code 2.1.337 | **your Claude token only**: `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`) or `ANTHROPIC_API_KEY`, whichever is set on the host |
-| pi, omp, openclaw, hermes | pi 0.73.1, oh-my-pi 19.4.5, OpenClaw, Hermes Agent (official PyPI 0.19.0) | `OPENROUTER_API_KEY` (or `keychain:openrouter`), model `openrouter/free` |
-| paseo, paperclip | orchestrators; their worker is opencode on `openrouter/free`, **no claude binary installed** | `OPENROUTER_API_KEY` |
+| claude | Claude Code 2.1.337 | Anthropic (`examples/credentials/anthropic.toml`: `CLAUDE_CODE_OAUTH_TOKEN` via `claude setup-token`, or `ANTHROPIC_API_KEY`) |
+| pi, omp, openclaw, hermes | pi 0.73.1, oh-my-pi 19.4.5, OpenClaw, Hermes Agent (official PyPI 0.19.0) | OpenRouter, model `openrouter/free` (`examples/credentials/openrouter.toml`) |
+| paseo, paperclip | orchestrators; their worker is opencode on `openrouter/free`, no claude binary installed | OpenRouter |
 
-Token split is enforced three ways (and by a unit test over all kits): only `claude` has an Anthropic credential, non-claude kits don't allowlist any Anthropic host, and claude doesn't allowlist OpenRouter; so a misconfigured tool gets a 403, never the wrong token.
+**Templates never carry credentials or provider hosts** (a unit test enforces it): which secrets a sandbox may use is the sandbox file's choice.
+A template without credentials selected simply gets 403 from the proxy when it calls a provider.
 
-**Persistence:** `persist = ["/home/sandbox"]` maps `<data>/<name>/state/home_sandbox` into the guest as `HOME`, so every tool's dotfiles (sessions, auth, DBs, `~/.claude.json`) survive across runs. Kit entrypoints seed defaults once, because the mount hides image files. State is keyed by the sandbox `name`: use distinct names for separate instances. `publish = ["3100:3100"]` forwards 127.0.0.1:3100 to the guest (done by `sandbox` itself, since `container run -p` doesn't forward on an `--internal` network).
+**Persistence:** `persist = ["/home/sandbox"]` maps `<data>/<name>/state/home_sandbox` into the guest as `HOME`, so every tool's dotfiles (sessions, auth, DBs, `~/.claude.json`) survive across runs. Template entrypoints seed defaults once, because the mount hides image files. State is keyed by the sandbox `name`: use distinct names for separate instances. `publish = ["3100:3100"]` forwards 127.0.0.1:3100 to the guest (done by `sandbox` itself, since `container run -p` doesn't forward on an `--internal` network).
 
 ## How it works
 1. Repos in `[[repos]]` are cloned on the host (host git creds) into `<data>/<name>/repos` and mounted at `/work`.
@@ -38,8 +41,8 @@ Token split is enforced three ways (and by a unit test over all kits): only `cla
 
 Also checked by hand in real VMs: `[[repos]]` clone on the host and mount at `/work/<repo>` (no tokens in `.git/config`); `npm view`/`npm i -g @anthropic-ai/claude-code` work through the proxy; `claude -p` reaches api.anthropic.com with the placeholder env var and the proxy's injected key; `sandbox ls`, `sandbox stop` and `sandbox tui` (list, live proxy log, `s` to stop) manage live sandboxes and leave no network or container behind.
 
-## Kit status (fake tokens, container 1.7.1)
-`scripts/kits-e2e.sh`: for every kit, only its own placeholder is in the guest, the other vendor's host is 403, state survives a second run, and the tool's request reaches its provider through the proxy (OpenRouter/Anthropic reject the fake key). Not confirmed without real tokens: an actual `openrouter/free` reply, Claude OAuth-token header handling, paseo/paperclip actually dispatching a worker run (paseo's provider discovery also wants npm/GitHub, which the kit does not allow).
+## Template status (fake tokens, container 1.7.1)
+`scripts/templates-e2e.sh`: for every template (given the credentials its sandbox file selected), only that provider's placeholder is in the guest, the other vendor's host is 403, state survives a second run, and the tool's request reaches its provider through the proxy (OpenRouter/Anthropic reject the fake key). Not confirmed without real tokens: an actual `openrouter/free` reply, Claude OAuth-token header handling, paseo/paperclip actually dispatching a worker run (paseo's provider discovery also wants npm/GitHub, which the template does not allow).
 
 ## Known limits
 - The guest has no DNS, so programs must honour `HTTPS_PROXY`/`HTTP_PROXY` (curl, git, npm, pip, most SDKs do). Programs that ignore it simply can't connect. Verified with npm and Claude Code (see below).
@@ -68,7 +71,7 @@ Limits: only the first `publish` port is routed; one upstream per TCP connection
 ## libsandbox (C API)
 
 `crates/libsandbox` builds `libsandbox.dylib` / `libsandbox.a` and `include/sandbox.h`: every `sandbox` command as a C function
-(`sandbox_run`, `sandbox_dry_run`, `sandbox_config_check`, `sandbox_ls` (JSON), `sandbox_stop`, `sandbox_log_tail`, `sandbox_kit_list`, `sandbox_kit_build`,
+(`sandbox_run`, `sandbox_dry_run`, `sandbox_config_check`, `sandbox_ls` (JSON), `sandbox_stop`, `sandbox_log_tail`, `sandbox_template_list`, `sandbox_template_build`,
 `sandbox_gateway_serve|install|uninstall`). The `sandbox` CLI and the library share one implementation (`crates/sandbox`, lib `sandbox_core`).
 Errors: `int` functions return -1, `char*` functions NULL, and `sandbox_last_error()` says why; free returned strings with `sandbox_string_free`.
 `scripts/c-smoke.sh` links a C program against it and runs a real sandbox (start, list, stop).

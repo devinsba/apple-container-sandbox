@@ -1,4 +1,4 @@
-/* Drives libsandbox from C: version, kits, config check, dry run, a real run + ls + stop, error path. */
+/* Drives libsandbox from C: version, templates, config check, dry run, a real run + ls + stop, error path. */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,9 +15,9 @@ int main(int argc, char **argv) {
   cfg = argc > 1 ? argv[1] : "tests/c/sandbox.toml";
   printf("libsandbox %s\n", sandbox_version());
 
-  char *kits = sandbox_kit_list();
-  CHECK(kits && strstr(kits, "paperclip"));
-  sandbox_string_free(kits);
+  char *templates = sandbox_template_list();
+  CHECK(templates && strstr(templates, "paperclip"));
+  sandbox_string_free(templates);
 
   CHECK(sandbox_config_check(cfg) == 0);
   char *plan = sandbox_dry_run(cfg);

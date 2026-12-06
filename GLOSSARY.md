@@ -12,12 +12,12 @@ _Avoid_: VM, box, container (that is the runtime's word for the same thing)
 The shareable file describing what a Sandbox looks like: image, command, repos, network rules, credentials, persistence.
 _Avoid_: Manifest, sandbox file, profile
 
-**Kit**:
-A prebuilt, pinned image plus default Config values for one tool, which a Config adopts by name.
-_Avoid_: Template, preset, runner
+**Template**:
+A prebuilt, pinned image plus default Config values for one tool, which a Config adopts by name; it never includes Credentials.
+_Avoid_: Kit, preset, runner
 
 **Agent**:
-An AI tool run inside a Sandbox, usually via a Kit.
+An AI tool run inside a Sandbox, usually via a Template.
 _Avoid_: Bot, worker (except where a tool itself uses that word)
 
 **Fleet**:

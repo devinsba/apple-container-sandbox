@@ -1,0 +1,5 @@
+# Claude Code. Credentials are not part of the template: see examples/credentials/anthropic.toml.
+command = ["claude"]
+persist = ["/home/sandbox"]
+[env]
+HOME = "/home/sandbox"

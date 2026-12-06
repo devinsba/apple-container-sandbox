@@ -17,9 +17,9 @@ enum Cmd {
     Ls,
     /// Stop a running sandbox.
     Stop { name: String },
-    /// Prebuilt agent images ("kits").
+    /// Prebuilt agent images ("templates").
     #[command(subcommand)]
-    Kit(KitCmd),
+    Template(TemplateCmd),
     /// Fleet dashboard.
     Tui,
     /// Serve http://<name>.sandbox.svc/ for running sandboxes.
@@ -41,9 +41,9 @@ enum GatewayCmd {
 }
 
 #[derive(clap::Subcommand)]
-enum KitCmd {
+enum TemplateCmd {
     List,
-    /// Build a kit image (or `all`).
+    /// Build a template image (or `all`).
     Build { name: String },
 }
 
@@ -62,11 +62,11 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Stop { name } => state::stop(&name),
-        Cmd::Kit(KitCmd::List) => {
-            print!("{}", run::kit_list());
+        Cmd::Template(TemplateCmd::List) => {
+            print!("{}", run::template_list());
             Ok(())
         }
-        Cmd::Kit(KitCmd::Build { name }) => run::kit_build(&name),
+        Cmd::Template(TemplateCmd::Build { name }) => run::template_build(&name),
         Cmd::Tui => tui::run(),
         Cmd::Gateway(GatewayCmd::Serve { port }) => gateway::serve(port).await,
         Cmd::Gateway(GatewayCmd::Install) => gateway::install(),
