@@ -1,0 +1,13 @@
+# pi on OpenRouter's free router. Never touches the Claude token.
+command = ["pi", "--provider", "openrouter", "--model", "openrouter/openrouter/free"]
+persist = ["/home/sandbox"]
+[env]
+HOME = "/home/sandbox"
+[network]
+allow = ["openrouter.ai"]
+[[credentials]]
+host = "openrouter.ai"
+header = "authorization"
+prefix = "Bearer "
+source = "env:OPENROUTER_API_KEY"   # or keychain:openrouter
+placeholder_env = "OPENROUTER_API_KEY"

@@ -1,0 +1,3 @@
+name = "csmoke"
+image = "node:22-slim"
+command = ["sleep", "300"]

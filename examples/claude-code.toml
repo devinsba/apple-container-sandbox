@@ -1,0 +1,20 @@
+# AI agent sandbox: the guest only ever sees ANTHROPIC_API_KEY=sandbox-placeholder.
+name = "claude-code"
+image = "node:22"
+cpus = 4
+memory = "4G"
+command = ["sh", "-c", "npm i -g @anthropic-ai/claude-code && claude"]
+
+[[repos]]
+url = "https://github.com/your-org/your-repo.git"
+ref = "main"
+
+[network]
+allow = ["api.anthropic.com", "registry.npmjs.org", "github.com", "*.githubusercontent.com"]
+block = [{ host = "github.com", method = "DELETE" }]
+
+[[credentials]]
+host = "api.anthropic.com"
+header = "x-api-key"
+source = "env:ANTHROPIC_API_KEY"   # or keychain:<service>
+placeholder_env = "ANTHROPIC_API_KEY"

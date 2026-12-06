@@ -1,0 +1,13 @@
+[package]
+name = "sandbox-proxy"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+hudsucker = "0.25.0"
+sandbox-config = { version = "0.1.0", path = "../sandbox-config" }
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"

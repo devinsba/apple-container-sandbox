@@ -1,0 +1,289 @@
+use crate::state::{self, State};
+use anyhow::{bail, Context, Result};
+use sandbox_config::{Config, PLACEHOLDER};
+use std::{fs, path::Path, process::Command};
+
+const BUNDLE_SRC: &str = "/etc/ssl/cert.pem"; // macOS system roots
+
+fn container() -> std::process::Command {
+    // `container` installs to /usr/local/bin, which isn't always on PATH.
+    let mut c = std::process::Command::new("container");
+    c.env("PATH", format!("{}:/usr/local/bin", std::env::var("PATH").unwrap_or_default()));
+    c
+}
+
+/// Each sandbox gets its own 10.a.b.0/24 network; a.b is a 16-bit hash of the name.
+/// shortcut: two names can still collide (network create then fails); pick another name.
+fn subnet(name: &str) -> String {
+    let h = name.bytes().fold(0x811c9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x01000193));
+    let h = (h >> 16) ^ (h & 0xffff);
+    format!("10.{}.{}.0/24", h >> 8, h & 0xff)
+}
+
+/// Host-side bridge address of a `container` network (where the guest reaches the proxy).
+fn gateway(net: &str) -> Result<String> {
+    let out = container().args(["network", "inspect", net]).output()?;
+    anyhow::ensure!(out.status.success(), "container network inspect {net} failed");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    v[0]["status"]["ipv4Gateway"].as_str().map(str::to_string).context("network has no ipv4Gateway")
+}
+
+fn clone_repos(c: &Config, repos_dir: &Path) -> Result<()> {
+    fs::create_dir_all(repos_dir)?;
+    for r in &c.repos {
+        let dest = repos_dir.join(r.dir_name());
+        if dest.exists() {
+            continue;
+        }
+        let git = |args: &[&str], cwd: Option<&Path>| -> Result<()> {
+            let mut cmd = Command::new("git");
+            cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
+            if let Some(d) = cwd {
+                cmd.current_dir(d);
+            }
+            anyhow::ensure!(cmd.status()?.success(), "git {} failed", args.join(" "));
+            Ok(())
+        };
+        git(&["clone", &r.url, dest.to_str().unwrap()], None)?;
+        if let Some(rf) = &r.git_ref {
+            git(&["checkout", rf], Some(&dest))?;
+        }
+    }
+    Ok(())
+}
+
+/// Public CA + system roots, so SSL_CERT_FILE-style overrides keep working for
+/// hosts the proxy only tunnels. The CA private key never leaves the host.
+fn write_ca_bundle(ca_dir: &Path, out: &Path) -> Result<()> {
+    fs::create_dir_all(out)?;
+    let ca = fs::read_to_string(ca_dir.join("ca.crt"))?;
+    fs::write(out.join("ca.crt"), &ca)?;
+    fs::write(out.join("bundle.pem"), format!("{ca}\n{}", fs::read_to_string(BUNDLE_SRC).unwrap_or_default()))?;
+    Ok(())
+}
+
+fn random_token() -> Result<String> {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+pub fn container_args(c: &Config, net: &str, proxy_url: &str, sandbox_dir: &Path, tty: bool) -> Vec<String> {
+    let s = |x: &str| x.to_string();
+    let mut a = vec![s("run"), s("--rm"), s("--name"), format!("sandbox-{}", c.name)];
+    if tty {
+        a.push(s("-it"));
+    }
+    if let Some(n) = c.cpus {
+        a.extend([s("-c"), n.to_string()]);
+    }
+    if let Some(m) = &c.memory {
+        a.extend([s("-m"), m.clone()]);
+    }
+    a.extend([s("--network"), s(net)]);
+    for g in &c.persist {
+        a.extend([s("-v"), format!("{}:{g}", sandbox_dir.join("state").join(g.trim_matches('/').replace('/', "_")).display())]);
+    }
+    let workdir = c.workdir.clone().unwrap_or_else(|| match c.repos.first() {
+        Some(r) => format!("/work/{}", r.dir_name()),
+        None => s("/work"),
+    });
+    a.extend([
+        s("-v"), format!("{}:/work", sandbox_dir.join("repos").display()),
+        s("-v"), format!("{}:/etc/sandbox:ro", sandbox_dir.join("ca").display()),
+        s("-w"), workdir,
+    ]);
+    let mut env: Vec<(String, String)> = c.env.clone().into_iter().collect();
+    let bundle = "/etc/sandbox/bundle.pem";
+    // shortcut: proxy env vars are advisory, a guest can open sockets directly; see README (network.attach).
+    for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        env.push((s(k), s(proxy_url)));
+    }
+    env.push((s("NO_PROXY"), s("localhost,127.0.0.1")));
+    for k in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO"] {
+        env.push((s(k), s(bundle)));
+    }
+    env.push((s("NODE_EXTRA_CA_CERTS"), s("/etc/sandbox/ca.crt")));
+    for cr in c.credentials.iter().filter(|cr| sandbox_proxy::credential_active(cr)) {
+        if let Some(v) = &cr.placeholder_env {
+            env.push((v.clone(), s(PLACEHOLDER)));
+        }
+    }
+    for (k, v) in env {
+        a.extend([s("-e"), format!("{k}={v}")]);
+    }
+    a.push(c.image.clone());
+    a.extend(c.command.clone());
+    a
+}
+
+/// The `container` commands `run` would execute (placeholders for the gateway address and token).
+pub fn dry_run(config: &Path) -> Result<String> {
+    let c = Config::load(config)?;
+    let net = c.network.attach.clone().unwrap_or_else(|| format!("sandbox-{}", c.name));
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let url = format!("http://sandbox:{}@<gateway>:<port>", random_token()?);
+    Ok(format!("container network create --internal --subnet {} {net}\ncontainer {}", subnet(&c.name), container_args(&c, &net, &url, &state::dir(&c.name)?, tty).join(" ")))
+}
+
+/// Runs a sandbox until it exits; returns the guest command's exit code.
+pub async fn run(config: &Path) -> Result<i32> {
+    let c = Config::load(config)?;
+    let sandbox_dir = state::dir(&c.name)?;
+    let root = state::root()?;
+    if state::list().iter().any(|s| s.name == c.name) {
+        bail!("sandbox {} is already running", c.name);
+    }
+    let policy = sandbox_proxy::policy_from_config(&c)?;
+    sandbox_proxy::load_or_create_ca(&root.join("ca"))?;
+    write_ca_bundle(&root.join("ca"), &sandbox_dir.join("ca"))?;
+    for g in &c.persist {
+        fs::create_dir_all(sandbox_dir.join("state").join(g.trim_matches('/').replace('/', "_")))?;
+    }
+    clone_repos(&c, &sandbox_dir.join("repos"))?;
+
+    // An --internal network has no route off the host, so the proxy is the only way out.
+    // shortcut: egress is only as strict as this network; `network.attach` can weaken it.
+    let net = c.network.attach.clone().unwrap_or_else(|| format!("sandbox-{}", c.name));
+    let owns_net = c.network.attach.is_none();
+    let token = random_token()?;
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    // The bridge only exists while a container runs on the network, so the port is
+    // fixed up front and the proxy binds once the VM is up.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    if owns_net {
+        let st = container().args(["network", "create", "--internal", "--subnet", &subnet(&c.name), &net]).status()?;
+        anyhow::ensure!(st.success(), "creating network {net} failed (is `container system start` running?)");
+    }
+    if !c.publish.is_empty() {
+        crate::gateway::ensure_running();
+    }
+    let gw = gateway(&net)?;
+    let proxy_url = format!("http://sandbox:{token}@{gw}:{port}");
+    let args = container_args(&c, &net, &proxy_url, &sandbox_dir, tty);
+
+    let log = fs::OpenOptions::new().create(true).append(true).open(sandbox_dir.join("events.log"))?;
+    let _ = tracing_subscriber::fmt().with_writer(std::sync::Mutex::new(log)).with_ansi(false).try_init(); // a host app may already have a subscriber
+
+    let ca_dir = root.join("ca");
+    let addr = format!("{gw}:{port}");
+    let proxy = tokio::spawn(async move {
+        let listener = loop {
+            match tokio::net::TcpListener::bind(&addr).await {
+                Ok(l) => break l,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
+        };
+        sandbox_proxy::serve(listener, policy, Some(token), &ca_dir, std::future::pending()).await
+    });
+    state::write(&State {
+        name: c.name.clone(),
+        pid: std::process::id(),
+        image: c.image.clone(),
+        proxy: format!("{gw}:{port}"),
+        ip: None,
+        ports: vec![],
+        started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),
+    })?;
+
+    let mut child = tokio::process::Command::from(container()).args(&args).spawn().context("running `container` (installed?)")?;
+    // `container run -p` doesn't forward on an --internal network, so forward from the host ourselves.
+    let fwd = tokio::spawn(forward_ports(c.name.clone(), c.publish.clone()));
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let status = tokio::select! {
+        s = child.wait() => Some(s?),
+        _ = term.recv() => None,
+    };
+    if status.is_none() {
+        let _ = container().args(["stop", &format!("sandbox-{}", c.name)]).status();
+        let _ = child.wait().await;
+    }
+    proxy.abort();
+    fwd.abort();
+    if owns_net {
+        let _ = container().args(["network", "delete", &net]).status();
+    }
+    state::remove(&c.name);
+    Ok(status.map_or(0, |s| s.code().unwrap_or(1)))
+}
+
+/// 127.0.0.1:HOST -> guest-ip:GUEST for each `publish` entry (loopback only).
+async fn forward_ports(name: String, publish: Vec<String>) {
+    let container_name = format!("sandbox-{name}");
+    if publish.is_empty() {
+        return;
+    }
+    let mut ip = None;
+    for _ in 0..300 {
+        if let Ok(o) = container().args(["inspect", &container_name]).output() {
+            let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
+            ip = v[0]["status"]["networks"][0]["ipv4Address"].as_str().map(|a| a.split('/').next().unwrap_or(a).to_string());
+        }
+        if ip.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let Some(ip) = ip else { return };
+    if let Some(mut st) = state::list().into_iter().find(|s| s.name == name) {
+        st.ip = Some(ip.clone());
+        st.ports = publish.iter().filter_map(|p| p.split_once(':')?.1.parse().ok()).collect();
+        let _ = state::write(&st);
+    }
+    for p in publish {
+        let Some((h, g)) = p.split_once(':') else { continue };
+        let (Ok(listener), target) = (tokio::net::TcpListener::bind(format!("127.0.0.1:{h}")).await, format!("{ip}:{g}")) else {
+            eprintln!("sandbox: cannot bind 127.0.0.1:{h} for publish {p}");
+            continue;
+        };
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = listener.accept().await {
+                let target = target.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut u) = tokio::net::TcpStream::connect(&target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                    }
+                });
+            }
+        });
+    }
+}
+
+pub fn kit_list() -> String {
+    sandbox_config::KITS.iter().map(|k| format!("{}\t{}\n", k.name, k.image())).collect()
+}
+
+/// Builds kit images with plain `container build` (host network, no secrets involved).
+pub fn kit_build(which: &str) -> Result<()> {
+    let kits: Vec<_> = sandbox_config::KITS.iter().filter(|k| which == "all" || k.name == which).collect();
+    anyhow::ensure!(!kits.is_empty(), "unknown kit {which}; see `sandbox kit list`");
+    for k in kits {
+        let dir = std::env::temp_dir().join(format!("sandbox-kit-{}-{}", k.name, std::process::id()));
+        fs::create_dir_all(&dir)?;
+        for (f, body) in k.files {
+            fs::write(dir.join(f), body)?;
+        }
+        let st = container().args(["build", "-t", &k.image()]).arg(&dir).status()?;
+        fs::remove_dir_all(&dir)?;
+        anyhow::ensure!(st.success(), "building kit {} failed", k.name);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args_have_proxy_placeholder_and_no_real_secret() {
+        let c = Config::parse(
+            "name='t'\nimage='node'\ncommand=['claude']\n[network]\nallow=['api.anthropic.com']\n\
+             [[credentials]]\nhost='api.anthropic.com'\nheader='x-api-key'\nsource='env:SANDBOX_TEST_UNSET'\nplaceholder_env='ANTHROPIC_API_KEY'",
+        )
+        .unwrap();
+        let a = container_args(&c, "sandbox-t", "http://192.168.64.1:9", Path::new("/h/.sandbox/t"), false).join(" ");
+        assert!(a.contains("ANTHROPIC_API_KEY=sandbox-placeholder") && a.contains("HTTPS_PROXY=http://192.168.64.1:9"));
+        assert!(a.ends_with("node claude") && a.contains("/h/.sandbox/t/repos:/work"));
+    }
+}

@@ -1,0 +1,24 @@
+name = "agents"
+image = "docker.io/library/node:22"
+memory = "4G"
+cpus = 4
+command = ["sh", "-c", '''
+npm i -g @anthropic-ai/claude-code @mariozechner/pi-coding-agent @oh-my-pi/pi-coding-agent @getpaseo/cli opencode-ai bun >/dev/null 2>&1
+mkdir -p /tmp/proj && cd /tmp/proj && git init -q
+echo "ENV ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY"
+for t in claude pi omp opencode paseo; do echo "VERSION $t: $($t --version 2>&1 | tail -1)"; done
+echo "== claude";   timeout 120 claude -p hi 2>&1 | tail -2
+echo "== pi";       timeout 120 pi -p hi 2>&1 | tail -2
+echo "== omp";      timeout 120 omp -p hi 2>&1 | tail -2
+echo "== opencode"; timeout 120 opencode run -m anthropic/claude-sonnet-5-5 hi 2>&1 | head -12
+echo "== paseo";    paseo daemon status 2>&1 | head -2
+echo "== skills";   timeout 200 npx -y skills add vercel-labs/agent-skills --skill web-design-guidelines -a claude-code -y 2>&1 | grep -E "✓|Done"
+test -f .claude/skills/web-design-guidelines/SKILL.md && echo "SKILL FILE PRESENT"
+''']
+[network]
+allow = ["registry.npmjs.org", "github.com", "api.github.com", "codeload.github.com", "*.githubusercontent.com", "api.anthropic.com", "*.anthropic.com", "opencode.ai", "*.opencode.ai", "models.dev"]
+[[credentials]]
+host = "api.anthropic.com"
+header = "x-api-key"
+source = "env:SANDBOX_FAKE_KEY"
+placeholder_env = "ANTHROPIC_API_KEY"

@@ -1,0 +1,8 @@
+# Run any untrusted program with no credentials and a tiny allowlist.
+name = "untrusted"
+image = "python:3.13-slim"
+memory = "1G"
+command = ["python", "-c", "import urllib.request as u; print(u.urlopen('https://pypi.org').status)"]
+
+[network]
+allow = ["pypi.org", "files.pythonhosted.org"]

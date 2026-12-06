@@ -1,0 +1,22 @@
+# Claude Code. The only kit that uses your Claude token. Export either on the host:
+#   CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`)  or  ANTHROPIC_API_KEY
+# Whichever is set is injected; the guest only sees placeholders.
+command = ["claude"]
+persist = ["/home/sandbox"]
+[env]
+HOME = "/home/sandbox"
+[network]
+allow = ["api.anthropic.com"]
+[[credentials]]
+host = "api.anthropic.com"
+header = "authorization"
+prefix = "Bearer "
+source = "env:CLAUDE_CODE_OAUTH_TOKEN"   # or keychain:<service>
+placeholder_env = "CLAUDE_CODE_OAUTH_TOKEN"
+optional = true
+[[credentials]]
+host = "api.anthropic.com"
+header = "x-api-key"
+source = "env:ANTHROPIC_API_KEY"
+placeholder_env = "ANTHROPIC_API_KEY"
+optional = true

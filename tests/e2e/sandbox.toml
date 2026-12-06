@@ -1,0 +1,18 @@
+name = "e2e"
+image = "docker.io/curlimages/curl:latest"
+command = ["sh","-c","""
+echo KEY_IN_GUEST=$MY_KEY
+echo INJECT: $(curl -sS -m20 -H "x-api-key: $MY_KEY" https://httpbin.org/headers | grep -i x-api-key)
+echo TUNNEL: $(curl -sS -m20 -o /dev/null -w '%{http_code}' https://example.com)
+echo DENIED: $(curl -sS -m20 https://example.org 2>&1 | tail -1)
+echo BLOCKRULE: $(curl -sS -m20 -o /dev/null -w '%{http_code}' https://httpbin.org/delete -X DELETE)
+echo BYPASS: $(env -u HTTPS_PROXY -u https_proxy curl -sS -m6 --noproxy '*' https://1.1.1.1 2>&1 | tail -1)
+"""]
+[network]
+allow = ["httpbin.org","example.com"]
+block = [{host="httpbin.org", method="DELETE"}]
+[[credentials]]
+host = "httpbin.org"
+header = "x-api-key"
+source = "env:SANDBOX_REAL_KEY"
+placeholder_env = "MY_KEY"
