@@ -127,22 +127,65 @@ fn resolve_secret(source: &str) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim_end().to_string())
 }
 
-/// Builds the policy and resolves every credential reference on the host.
-pub fn policy_from_config(c: &sandbox_config::Config) -> Result<Policy> {
-    let creds = c
-        .credentials
-        .iter()
-        .filter(|cr| credential_active(cr))
-        .map(|cr| {
-            let mut value = HeaderValue::from_str(&format!("{}{}", cr.prefix, resolve_secret(&cr.source)?))?;
-            value.set_sensitive(true);
-            Ok(policy::Cred { host: cr.host.clone(), header: HeaderName::from_bytes(cr.header.as_bytes())?, value })
-        })
-        .collect::<Result<_>>()?;
-    Ok(Policy::new(c.network.allow.clone(), c.network.block.clone(), creds))
+/// Builds the policy and resolves every credential reference on the host, once each.
+/// Also returns the placeholder env vars of the active credentials. An optional credential
+/// that cannot be resolved is skipped with a stderr warning (never the value).
+pub fn policy_from_config(c: &sandbox_config::Config) -> Result<(Policy, Vec<String>)> {
+    build_policy(c, resolve_secret, |m| eprintln!("{m}"))
 }
 
-/// Optional credentials are only active when the host can resolve their secret.
-pub fn credential_active(cr: &sandbox_config::Credential) -> bool {
-    !cr.optional || resolve_secret(&cr.source).is_ok()
+fn build_policy(
+    c: &sandbox_config::Config,
+    mut resolve: impl FnMut(&str) -> Result<String>,
+    mut warn: impl FnMut(String),
+) -> Result<(Policy, Vec<String>)> {
+    let (mut creds, mut placeholders) = (Vec::new(), Vec::new());
+    for cr in &c.credentials {
+        let secret = match resolve(&cr.source) {
+            Ok(v) => v,
+            Err(e) if cr.optional => {
+                warn(format!("warning: skipping optional credential for {} ({}): {e}", cr.host, cr.header));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let mut value = HeaderValue::from_str(&format!("{}{}", cr.prefix, secret))?;
+        value.set_sensitive(true);
+        creds.push(policy::Cred { host: cr.host.clone(), header: HeaderName::from_bytes(cr.header.as_bytes())?, value });
+        placeholders.extend(cr.placeholder_env.clone());
+    }
+    Ok((Policy::new(c.network.allow.clone(), c.network.block.clone(), creds), placeholders))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(optional: bool) -> sandbox_config::Config {
+        sandbox_config::Config::parse(&format!(
+            "name='t'\nimage='i'\n[network]\nallow=['a.com']\n[[credentials]]\nhost='a.com'\nheader='h'\nsource='env:K'\nplaceholder_env='P'\noptional={optional}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn resolves_once_and_warns_on_skipped_optional() {
+        let (mut calls, mut warns) = (0, vec![]);
+        let (_, ph) = build_policy(&cfg(true), |_| { calls += 1; anyhow::bail!("nope") }, |m| warns.push(m)).unwrap();
+        assert_eq!((calls, ph.len()), (1, 0));
+        assert!(warns.len() == 1 && warns[0].contains("a.com") && warns[0].contains("nope"));
+    }
+
+    #[test]
+    fn resolved_credential_is_active_once_without_warning() {
+        let (mut calls, mut warns) = (0, vec![]);
+        let (_, ph) = build_policy(&cfg(true), |_| { calls += 1; Ok("sekret".into()) }, |m| warns.push(m)).unwrap();
+        assert_eq!((calls, ph), (1, vec!["P".to_string()]));
+        assert!(warns.is_empty());
+    }
+
+    #[test]
+    fn required_failure_aborts() {
+        assert!(build_policy(&cfg(false), |_| anyhow::bail!("nope"), |_| {}).is_err());
+    }
 }
