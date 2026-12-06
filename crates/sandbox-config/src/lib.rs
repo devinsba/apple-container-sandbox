@@ -6,7 +6,8 @@ use std::{collections::BTreeMap, path::Path};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Prebuilt template (see `templates/`): its image and defaults are merged under this file.
+    /// Prebuilt template (see TEMPLATES): sets `image` (and `name`) when not given. A template only knows how to start its app;
+    /// everything else comes from this file.
     pub template: Option<String>,
     pub name: String,
     /// OCI image run inside the micro-VM.
@@ -37,50 +38,13 @@ pub struct Config {
     pub publish: Vec<String>,
 }
 
-pub struct Template {
-    pub name: &'static str,
-    /// Build context files (always includes `Dockerfile`).
-    pub files: &'static [(&'static str, &'static str)],
-}
+/// Templates live in their own repo and are published as arm64 images; this crate only knows their names.
+/// shortcut: adding a template means adding its name here too.
+pub const TEMPLATES: &[&str] = &["claude", "pi", "omp", "paseo", "openclaw", "hermes", "paperclip"];
+pub const TEMPLATE_REGISTRY: &str = "ghcr.io/devinsba/apple-container-sandbox-templates";
 
-macro_rules! template {
-    ($n:literal) => {
-        Template {
-            name: $n,
-            files: &[
-                ("Dockerfile", include_str!(concat!("../../../templates/", $n, "/Dockerfile"))),
-                ("entrypoint.sh", include_str!(concat!("../../../templates/", $n, "/entrypoint.sh"))),
-                ("template.toml", include_str!(concat!("../../../templates/", $n, "/template.toml"))),
-            ],
-        }
-    };
-}
-
-pub const TEMPLATES: &[Template] = &[template!("claude"), template!("pi"), template!("omp"), template!("paseo"), template!("openclaw"), template!("hermes"), template!("paperclip")];
-
-impl Template {
-    pub fn get(name: &str) -> Option<&'static Template> {
-        TEMPLATES.iter().find(|k| k.name == name)
-    }
-    pub fn defaults(&self) -> &'static str {
-        self.files.iter().find(|f| f.0 == "template.toml").map_or("", |f| f.1)
-    }
-    pub fn image(&self) -> String {
-        format!("sandbox-template-{}:latest", self.name)
-    }
-}
-
-/// Tables merge (user wins); lists concatenate except `command`, which the user replaces.
-fn merge(base: &mut toml::Table, over: toml::Table) {
-    for (k, v) in over {
-        match (base.get_mut(&k), v) {
-            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge(b, o),
-            (Some(toml::Value::Array(b)), toml::Value::Array(o)) if k != "command" => b.extend(o),
-            (_, v) => {
-                base.insert(k, v);
-            }
-        }
-    }
+pub fn template_image(name: &str) -> String {
+    format!("{TEMPLATE_REGISTRY}/{name}:latest")
 }
 
 /// Cloned on the host (host git credentials never enter the VM), then mounted.
@@ -154,6 +118,10 @@ pub enum Error {
 
 pub const PLACEHOLDER: &str = "sandbox-placeholder";
 
+fn check_template(k: &str) -> Result<(), Error> {
+    if TEMPLATES.contains(&k) { Ok(()) } else { Err(Error::Invalid(format!("unknown template {k:?}; known: {}", TEMPLATES.join(", ")))) }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self, Error> {
         Self::parse(&std::fs::read_to_string(path)?)
@@ -162,11 +130,11 @@ impl Config {
     pub fn parse(s: &str) -> Result<Self, Error> {
         let mut user: toml::Table = toml::from_str(s)?;
         if let Some(toml::Value::String(k)) = user.get("template").cloned() {
-            let template = Template::get(&k).ok_or_else(|| Error::Invalid(format!("unknown template {k:?}")))?;
-            let mut base: toml::Table = toml::from_str(template.defaults())?;
-            base.insert("name".into(), k.into());
-            base.insert("image".into(), template.image().into());
-            merge(&mut base, user);
+            check_template(&k)?;
+            let mut base = toml::Table::new();
+            base.insert("name".into(), k.clone().into());
+            base.insert("image".into(), template_image(&k).into());
+            base.extend(user); // user values win
             user = base;
         }
         let c: Config = toml::Value::Table(user).try_into()?;
@@ -219,24 +187,23 @@ impl Config {
 mod tests {
     use super::*;
 
-    /// Which credentials a sandbox may use is the user's choice, so no template may ship any (or allow a provider).
+    /// A template only says which image (and so which start command) to use: no settings, credentials or hosts.
     #[test]
-    fn templates_ship_no_credentials_or_provider_hosts() {
+    fn template_sets_only_name_and_image() {
         for k in TEMPLATES {
-            let c = Config::parse(&format!("template='{}'", k.name)).unwrap_or_else(|e| panic!("{}: {e}", k.name));
-            assert!(c.credentials.is_empty(), "{} ships credentials", k.name);
-            assert!(c.network.allow.iter().all(|h| !h.contains("anthropic") && !h.contains("openrouter")), "{} allows a provider", k.name);
-            assert!(c.env.keys().all(|e| !e.starts_with("ANTHROPIC") && !e.starts_with("CLAUDE") && !e.starts_with("OPENROUTER")), "{}", k.name);
-            assert!(!c.persist.is_empty(), "{} has no persisted state", k.name);
+            let c = Config::parse(&format!("template='{k}'")).unwrap_or_else(|e| panic!("{k}: {e}"));
+            assert_eq!((c.name.as_str(), c.image), (*k, template_image(k)));
+            assert!(c.command.is_empty() && c.env.is_empty() && c.persist.is_empty() && c.publish.is_empty());
+            assert!(c.credentials.is_empty() && c.network.allow.is_empty() && c.repos.is_empty());
         }
     }
 
     #[test]
     fn user_config_overrides_template() {
-        let c = Config::parse("template='pi'\nname='mine'\ncommand=['x']\n[network]\nallow=['example.com']").unwrap();
-        assert_eq!(c.name, "mine");
-        assert_eq!(c.command, ["x"]);
+        let c = Config::parse("template='pi'\nname='mine'\nimage='x:1'\ncommand=['x']\n[network]\nallow=['example.com']").unwrap();
+        assert_eq!((c.name.as_str(), c.image.as_str(), c.command[0].as_str()), ("mine", "x:1", "x"));
         assert!(c.network.allow == ["example.com"]);
+        assert!(Config::parse("template='nope'").is_err());
     }
 
     const BASE: &str = "name='a'\nimage='alpine'\n";

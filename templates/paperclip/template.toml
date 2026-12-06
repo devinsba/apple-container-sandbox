@@ -1,9 +1,0 @@
-# First run: onboard writes the config (and starts the server, so stop it), then the sandbox's own
-# hostname is allowed and the server restarts; paperclip rejects unknown Host headers with 403.
-command = ["sh", "-c", '''C=$HOME/.paperclip/instances/default/config.json; if [ ! -f $C ]; then paperclipai onboard --yes --bind lan --no-install-service & P=$!; until [ -f $C ]; do sleep 1; done; sleep 2; kill $P; wait $P; fi; paperclipai allowed-hostname paperclip.sandbox.svc; exec paperclipai run''']
-persist = ["/home/sandbox"]
-publish = ["3100:3100"]
-[env]
-HOME = "/home/sandbox"
-[network]
-allow = ["models.dev", "*.opencode.ai"]

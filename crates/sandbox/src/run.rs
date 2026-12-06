@@ -251,24 +251,7 @@ async fn forward_ports(name: String, publish: Vec<String>) {
 }
 
 pub fn template_list() -> String {
-    sandbox_config::TEMPLATES.iter().map(|k| format!("{}\t{}\n", k.name, k.image())).collect()
-}
-
-/// Builds template images with plain `container build` (host network, no secrets involved).
-pub fn template_build(which: &str) -> Result<()> {
-    let templates: Vec<_> = sandbox_config::TEMPLATES.iter().filter(|k| which == "all" || k.name == which).collect();
-    anyhow::ensure!(!templates.is_empty(), "unknown template {which}; see `sandbox template list`");
-    for k in templates {
-        let dir = std::env::temp_dir().join(format!("sandbox-template-{}-{}", k.name, std::process::id()));
-        fs::create_dir_all(&dir)?;
-        for (f, body) in k.files {
-            fs::write(dir.join(f), body)?;
-        }
-        let st = container().args(["build", "-t", &k.image()]).arg(&dir).status()?;
-        fs::remove_dir_all(&dir)?;
-        anyhow::ensure!(st.success(), "building template {} failed", k.name);
-    }
-    Ok(())
+    sandbox_config::TEMPLATES.iter().map(|k| format!("{k}\t{}\n", sandbox_config::template_image(k))).collect()
 }
 
 #[cfg(test)]

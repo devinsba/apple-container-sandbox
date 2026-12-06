@@ -1,0 +1,18 @@
+# paperclip UI at http://paperclip.sandbox.svc/ (run `sandbox gateway install` once); its worker is opencode on OpenRouter.
+template = "paperclip"
+name = "paperclip"
+persist = ["/home/sandbox"]
+publish = ["3100:3100"]
+
+[env]
+PAPERCLIP_ALLOWED_HOSTNAMES = "paperclip.sandbox.svc"
+
+[network]
+allow = ["openrouter.ai", "models.dev", "*.opencode.ai"]
+
+[[credentials]]
+host = "openrouter.ai"
+header = "authorization"
+prefix = "Bearer "
+source = "env:OPENROUTER_API_KEY"   # or keychain:openrouter
+placeholder_env = "OPENROUTER_API_KEY"

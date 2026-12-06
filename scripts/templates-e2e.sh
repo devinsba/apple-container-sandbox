@@ -1,6 +1,6 @@
 #!/bin/sh
 # Real micro-VM check of every template with FAKE tokens (routing/isolation/persistence, not model replies).
-# Needs: `sandbox template build all` done, network. Host has BOTH tokens set so leaks would show.
+# Needs network and the template images (pulled from ghcr, or built locally under the same names). Host has BOTH tokens set so leaks would show.
 set -u
 cd "$(dirname "$0")/.."
 cargo build -q
@@ -11,9 +11,8 @@ unset CLAUDE_CODE_OAUTH_TOKEN
 check() { if echo "$OUT" | grep -qE "$2"; then echo "  ok   $1"; else echo "  FAIL $1 (want /$2/)"; fail=1; fi; }
 run() { # template tool-cmd expect-regex other-host
   template=$1; name=e2e-$1; rm -rf "$D/$name"
-  cat > $T/$template.toml <<EOF
-template = "$template"
-name = "$name"
+  # the example config for the template (persist, credentials, hosts) with a probing command instead of its own
+  { cat <<EOF
 command = ["sh", "-c", '''
 env | grep -E 'OPENROUTER|ANTHROPIC|CLAUDE' | sed 's/^/ENV /'
 [ -f \$HOME/marker ] && echo "MARKER=\$(cat \$HOME/marker)"; echo persisted > \$HOME/marker
@@ -21,8 +20,7 @@ curl -sS -m10 -o /dev/null https://$4 2>&1 | grep -o 'response 403' | sed 's/^/C
 $2
 ''']
 EOF
-  # the user picks credentials per sandbox: claude gets Anthropic, every other template OpenRouter
-  if [ "$template" = claude ]; then cat examples/credentials/anthropic.toml; else cat examples/credentials/openrouter.toml; fi >> $T/$template.toml
+    grep -v '^command = ' examples/templates/$template.toml | sed "s/^name = .*/name = \"$name\"/"; } > $T/$template.toml
   echo "== $template"
   OUT=$(./target/debug/sandbox run -f $T/$template.toml 2>&1 | grep -v '^\[[0-9]')   # run 1
   OUT=$(./target/debug/sandbox run -f $T/$template.toml 2>&1 | grep -v '^\[[0-9]')   # run 2 sees run 1's state
@@ -49,7 +47,7 @@ run openclaw 'timeout 90 openclaw agent --local -m hi --model openrouter/openrou
 run paseo    '(paseo daemon run >/dev/null 2>&1 &); sleep 15; paseo daemon status 2>&1 | grep "^pid:" | sed "s/^/DAEMON /"' 'DAEMON pid: [0-9]+' api.anthropic.com orchestrator
 # paperclip: web UI must answer on the host's loopback via the published port, and onboarding must persist.
 echo "== paperclip"; rm -rf "$D/e2e-paperclip"
-{ printf 'template = "paperclip"\nname = "e2e-paperclip"\n'; cat examples/credentials/openrouter.toml; } > $T/pc.toml
+sed 's/^name = .*/name = "e2e-paperclip"/' examples/templates/paperclip.toml > $T/pc.toml
 ./target/debug/sandbox run -f $T/pc.toml >/dev/null 2>&1 &
 code=000; for i in $(seq 1 30); do sleep 5; code=$(curl -s -m3 -o /dev/null -w '%{http_code}' http://127.0.0.1:3100/api/health); [ "$code" = 200 ] && break; done
 [ "$code" = 200 ] && echo "  ok   UI health on 127.0.0.1:3100" || { echo "  FAIL UI health ($code)"; fail=1; }

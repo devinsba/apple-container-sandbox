@@ -1,0 +1,15 @@
+# paseo daemon; its worker agent is opencode on OpenRouter's free router.
+template = "paseo"
+name = "paseo"
+command = ["sh", "-c", 'mkdir -p $HOME/.config/opencode && echo "{\"model\":\"openrouter/openrouter/free\"}" > $HOME/.config/opencode/opencode.json && exec paseo daemon run']
+persist = ["/home/sandbox"]
+
+[network]
+allow = ["openrouter.ai", "models.dev", "*.opencode.ai"]
+
+[[credentials]]
+host = "openrouter.ai"
+header = "authorization"
+prefix = "Bearer "
+source = "env:OPENROUTER_API_KEY"   # or keychain:openrouter
+placeholder_env = "OPENROUTER_API_KEY"

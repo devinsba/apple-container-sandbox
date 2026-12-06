@@ -1,4 +1,0 @@
-command = ["omp", "--model", "openrouter/openrouter/free"]
-persist = ["/home/sandbox"]
-[env]
-HOME = "/home/sandbox"

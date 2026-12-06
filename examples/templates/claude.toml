@@ -1,5 +1,9 @@
-# Append to a sandbox.toml to let that sandbox use your Claude token. Whichever secret exists on the host is injected;
-# the guest only sees placeholders. Export CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`) or ANTHROPIC_API_KEY.
+# Claude Code using your Claude token. Export CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`) or ANTHROPIC_API_KEY on the host;
+# whichever exists is injected and the guest only sees placeholders.
+template = "claude"
+name = "claude"
+persist = ["/home/sandbox"]
+
 [network]
 allow = ["api.anthropic.com"]
 

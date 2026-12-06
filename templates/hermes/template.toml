@@ -1,4 +1,0 @@
-command = ["hermes", "chat", "--provider", "openrouter", "-m", "openrouter/free"]
-persist = ["/home/sandbox"]
-[env]
-HOME = "/home/sandbox"

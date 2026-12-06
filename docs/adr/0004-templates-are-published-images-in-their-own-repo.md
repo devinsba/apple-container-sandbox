@@ -1,0 +1,3 @@
+# Templates are published images from their own repository
+
+Templates live in `apple-container-sandbox-templates` and CI publishes arm64 images to ghcr; this repo only knows their names and where the images live, and the start command is the image's own `CMD`. We rejected embedding Dockerfiles in the CLI and building on the user's machine because it tied template updates to CLI releases and made every first run a long local build. Only arm64 is built because Apple's `container` runs only on Apple silicon. Consequence: the names list in this repo must be updated when a template is added, and a first run needs registry access to pull.

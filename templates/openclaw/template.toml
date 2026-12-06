@@ -1,4 +1,0 @@
-command = ["openclaw", "agent", "--local", "--model", "openrouter/openrouter/free", "-m", "hello"]
-persist = ["/home/sandbox"]
-[env]
-HOME = "/home/sandbox"

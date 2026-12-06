@@ -7,26 +7,24 @@ Real API keys never enter the VM: a host-side proxy injects them per destination
 - `crates/sandbox-proxy` – deny-by-default allowlist, block rules (host/method/path), credential injection via local MITM CA.
 - `crates/sandbox` – the `sandbox` CLI + TUI: `sandbox run -f sandbox.toml [--dry-run]`, `sandbox ls`, `sandbox stop NAME`, `sandbox tui`.
 
-## Templates (prebuilt agent sandboxes)
-`sandbox template list` / `sandbox template build all|<name>` build OCI images from `templates/<name>/` (pinned tool versions; build has host network, no secrets).
-A sandbox file picks a template and the credentials *you* want that sandbox to have:
+## Templates (prebuilt agent images)
+Templates live in their own repo, [apple-container-sandbox-templates](https://github.com/devinsba/apple-container-sandbox-templates),
+and are published as arm64 images to `ghcr.io/devinsba/apple-container-sandbox-templates/<name>:latest`.
+A template only knows **how to start its app** (the image `CMD`); it sets no model, provider, credential, host or user setting.
+In a sandbox file, `template = "pi"` just fills in `image` (and a default `name`); everything else is yours, and any key you give wins
+(including `image`, to pin a tag, and `command`, to replace the start command):
 ```toml
-template = "pi"          # claude | pi | omp | paseo | openclaw | hermes | paperclip
+template = "pi"          # claude | pi | omp | paseo | openclaw | hermes | paperclip  (`sandbox template list`)
 name = "my-pi"
-# + the contents of examples/credentials/openrouter.toml (or anthropic.toml, or your own [[credentials]])
+command = ["pi", "--provider", "openrouter", "--model", "openrouter/openrouter/free"]
+persist = ["/home/sandbox"]
+# + network.allow and [[credentials]] for the provider you chose
 ```
-Anything else in the file overrides the template (tables merge, `network.allow`/`credentials`/`repos` append, `command` replaces).
+`examples/templates/<name>.toml` has a complete, working config for each template (Claude on Anthropic; the rest on OpenRouter's
+`openrouter/free`). Which secrets a sandbox may use is always that sandbox file's choice; a template without credentials gets 403
+from the proxy when it calls a provider.
 
-| template | runs | model/provider it is set up for |
-|---|---|---|
-| claude | Claude Code 2.1.337 | Anthropic (`examples/credentials/anthropic.toml`: `CLAUDE_CODE_OAUTH_TOKEN` via `claude setup-token`, or `ANTHROPIC_API_KEY`) |
-| pi, omp, openclaw, hermes | pi 0.73.1, oh-my-pi 19.4.5, OpenClaw, Hermes Agent (official PyPI 0.19.0) | OpenRouter, model `openrouter/free` (`examples/credentials/openrouter.toml`) |
-| paseo, paperclip | orchestrators; their worker is opencode on `openrouter/free`, no claude binary installed | OpenRouter |
-
-**Templates never carry credentials or provider hosts** (a unit test enforces it): which secrets a sandbox may use is the sandbox file's choice.
-A template without credentials selected simply gets 403 from the proxy when it calls a provider.
-
-**Persistence:** `persist = ["/home/sandbox"]` maps `<data>/<name>/state/home_sandbox` into the guest as `HOME`, so every tool's dotfiles (sessions, auth, DBs, `~/.claude.json`) survive across runs. Template entrypoints seed defaults once, because the mount hides image files. State is keyed by the sandbox `name`: use distinct names for separate instances. `publish = ["3100:3100"]` forwards 127.0.0.1:3100 to the guest (done by `sandbox` itself, since `container run -p` doesn't forward on an `--internal` network).
+**Persistence:** `persist = ["/home/sandbox"]` maps `<data>/<name>/state/home_sandbox` into the guest as `HOME`, so every tool's dotfiles (sessions, auth, DBs, `~/.claude.json`) survive across runs. State is keyed by the sandbox `name`: use distinct names for separate instances. `publish = ["3100:3100"]` forwards 127.0.0.1:3100 to the guest (done by `sandbox` itself, since `container run -p` doesn't forward on an `--internal` network).
 
 ## How it works
 1. Repos in `[[repos]]` are cloned on the host (host git creds) into `<data>/<name>/repos` and mounted at `/work`.

@@ -13,7 +13,7 @@ The shareable file describing what a Sandbox looks like: image, command, repos, 
 _Avoid_: Manifest, sandbox file, profile
 
 **Template**:
-A prebuilt, pinned image plus default Config values for one tool, which a Config adopts by name; it never includes Credentials.
+A published image that knows only how to start one tool; a Config adopts it by name and supplies every setting and Credential itself.
 _Avoid_: Kit, preset, runner
 
 **Agent**:

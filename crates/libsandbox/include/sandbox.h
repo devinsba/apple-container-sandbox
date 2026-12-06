@@ -21,7 +21,6 @@ char *sandbox_ls(void);                              /* JSON array of running sa
 int   sandbox_stop(const char *name);
 char *sandbox_log_tail(const char *name, unsigned lines);
 char *sandbox_template_list(void);                        /* "name\timage\n" lines */
-int   sandbox_template_build(const char *name);           /* template name or "all" */
 int   sandbox_gateway_serve(uint16_t port);          /* blocks */
 int   sandbox_gateway_install(void);                 /* launchd service + /etc/resolver */
 int   sandbox_gateway_uninstall(void);

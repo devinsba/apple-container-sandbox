@@ -1,6 +1,0 @@
-command = ["paseo", "daemon", "run"]
-persist = ["/home/sandbox"]
-[env]
-HOME = "/home/sandbox"
-[network]
-allow = ["models.dev", "*.opencode.ai"]

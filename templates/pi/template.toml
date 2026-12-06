@@ -1,5 +1,0 @@
-# pi on OpenRouter's free router. Credentials are not part of the template: see examples/credentials/openrouter.toml.
-command = ["pi", "--provider", "openrouter", "--model", "openrouter/openrouter/free"]
-persist = ["/home/sandbox"]
-[env]
-HOME = "/home/sandbox"

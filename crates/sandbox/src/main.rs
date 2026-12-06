@@ -43,8 +43,6 @@ enum GatewayCmd {
 #[derive(clap::Subcommand)]
 enum TemplateCmd {
     List,
-    /// Build a template image (or `all`).
-    Build { name: String },
 }
 
 #[tokio::main]
@@ -66,7 +64,6 @@ async fn main() -> anyhow::Result<()> {
             print!("{}", run::template_list());
             Ok(())
         }
-        Cmd::Template(TemplateCmd::Build { name }) => run::template_build(&name),
         Cmd::Tui => tui::run(),
         Cmd::Gateway(GatewayCmd::Serve { port }) => gateway::serve(port).await,
         Cmd::Gateway(GatewayCmd::Install) => gateway::install(),

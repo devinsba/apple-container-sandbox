@@ -109,12 +109,6 @@ pub extern "C" fn sandbox_template_list() -> *mut c_char {
     guard(std::ptr::null_mut(), || out_str(run::template_list()))
 }
 
-/// Build one template image, or all with "all".
-#[no_mangle]
-pub extern "C" fn sandbox_template_build(name: *const c_char) -> c_int {
-    guard(-1, || run::template_build(str_arg(name)?).map(|_| 0))
-}
-
 /// Serve http://<name>.sandbox.svc/ in this process; blocks (and only returns on error).
 #[no_mangle]
 pub extern "C" fn sandbox_gateway_serve(port: u16) -> c_int {

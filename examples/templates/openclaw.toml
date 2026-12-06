@@ -1,0 +1,16 @@
+# openclaw on OpenRouter's free router. Onboarding stores only the placeholder key; the proxy injects the real one.
+# (`openclaw models set` was not exercised end to end.)
+template = "openclaw"
+name = "openclaw"
+command = ["sh", "-c", 'if [ ! -e $HOME/.sandbox-onboarded ]; then openclaw onboard --non-interactive --accept-risk --auth-choice openrouter-api-key --openrouter-api-key "$OPENROUTER_API_KEY" --skip-daemon --skip-channels --skip-skills --skip-health --skip-search && openclaw models set openrouter/openrouter/free && touch $HOME/.sandbox-onboarded; fi; exec openclaw chat --local']
+persist = ["/home/sandbox"]
+
+[network]
+allow = ["openrouter.ai"]
+
+[[credentials]]
+host = "openrouter.ai"
+header = "authorization"
+prefix = "Bearer "
+source = "env:OPENROUTER_API_KEY"   # or keychain:openrouter
+placeholder_env = "OPENROUTER_API_KEY"
