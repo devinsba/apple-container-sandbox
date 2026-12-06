@@ -71,14 +71,14 @@ fn stdin_tty() -> bool {
 pub extern "C" fn sandbox_run(config_path: *const c_char) -> c_int {
     guard(-1, || {
         let p = str_arg(config_path)?;
-        block_on(run::run(p.as_ref(), stdin_tty()))
+        block_on(run::run(p.as_ref(), stdin_tty(), false))
     })
 }
 
 /// The `container` commands `sandbox_run` would execute, as text.
 #[no_mangle]
 pub extern "C" fn sandbox_dry_run(config_path: *const c_char) -> *mut c_char {
-    guard(std::ptr::null_mut(), || out_str(run::dry_run(str_arg(config_path)?.as_ref(), stdin_tty())?))
+    guard(std::ptr::null_mut(), || out_str(run::dry_run(str_arg(config_path)?.as_ref(), stdin_tty(), false)?))
 }
 
 /// Validate a config file (parse, merge its template, check credentials/allowlist rules).
