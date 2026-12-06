@@ -128,11 +128,17 @@ pub fn dry_run(config: &Path, tty: bool, detach: bool) -> Result<String> {
     let url = format!("http://sandbox:{}@<gateway>:<port>", random_token()?);
     let (tty, pre) = if detach {
         let log = state::dir(&c.name)?.join("events.log");
-        (false, format!("setsid {} >> {} 2>&1 < /dev/null\n", detached_args(&abs(config)).join(" "), log.display()))
+        let (exe, args) = detached_command(config);
+        (false, format!("# re-execs (new session via setsid(2), stdin /dev/null, stdout+stderr appended to {}): {} {}\n", log.display(), exe.display(), args.join(" ")))
     } else {
         (tty, String::new())
     };
     Ok(format!("{pre}container network create --internal --subnet {} {net}\ncontainer {}", subnet(&c.name), container_args(&c, &net, &url, &state::dir(&c.name)?, tty, detach).join(" ")))
+}
+
+/// Whether this process's stdin is a terminal (the CLI and libsandbox both ask this to decide `tty`).
+pub fn stdin_tty() -> bool {
+    std::io::IsTerminal::is_terminal(&std::io::stdin())
 }
 
 fn abs(p: &Path) -> std::path::PathBuf {
@@ -140,8 +146,10 @@ fn abs(p: &Path) -> std::path::PathBuf {
 }
 
 /// The command a detached launch re-execs: the foreground `run`, told it is detached.
-fn detached_args(config: &Path) -> Vec<String> {
-    ["sandbox", "run", "--detached-child", "-f"].iter().map(|x| x.to_string()).chain([config.display().to_string()]).collect()
+fn detached_command(config: &Path) -> (std::path::PathBuf, Vec<String>) {
+    // A host app isn't the `sandbox` binary, so fall back to PATH then.
+    let exe = std::env::current_exe().ok().filter(|e| e.file_name().is_some_and(|n| n == "sandbox")).unwrap_or_else(|| "sandbox".into());
+    (exe, ["run", "--detached-child", "-f"].iter().map(|x| x.to_string()).chain([abs(config).display().to_string()]).collect())
 }
 
 /// Re-execs `sandbox run` under setsid with no tty and stdio in the sandbox's log file
@@ -156,11 +164,9 @@ pub fn start_detached(config: &Path) -> Result<()> {
     fs::create_dir_all(&dir)?;
     let logpath = dir.join("events.log");
     let log = fs::OpenOptions::new().create(true).append(true).open(&logpath)?;
-    // A host app isn't the `sandbox` binary, so fall back to PATH then.
-    let exe = std::env::current_exe().ok().filter(|e| e.file_name().is_some_and(|n| n == "sandbox")).unwrap_or_else(|| "sandbox".into());
-    let args = detached_args(&abs(config));
+    let (exe, args) = detached_command(config);
     let mut cmd = Command::new(exe);
-    cmd.args(&args[1..]).stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    cmd.args(&args).stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
     // SAFETY: setsid is async-signal-safe; it drops the controlling terminal and process group.
     unsafe { cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
     let mut child = cmd.spawn().context("starting detached `sandbox run`")?;
@@ -174,7 +180,20 @@ pub fn start_detached(config: &Path) -> Result<()> {
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    bail!("sandbox {} did not start within 120s; see {}", c.name, logpath.display())
+    // SIGTERM lets the child tear down its network and state; SIGKILL only if it doesn't within ~10s.
+    // SAFETY: plain kill(2) on our own child's pid.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    for _ in 0..50 {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    if child.try_wait()?.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    bail!("sandbox {} did not start within 120s (stopped it); see {}", c.name, logpath.display())
 }
 
 /// Resolves on the first of SIGTERM (`sandbox stop`), SIGHUP (terminal closed) or SIGINT (Ctrl-C).
@@ -184,6 +203,21 @@ fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
     Ok(async move {
         tokio::select! { _ = a.recv() => {}, _ = b.recv() => {}, _ = c.recv() => {} }
     })
+}
+
+/// Removes the per-sandbox network and state file on drop, so every exit path (signal, early `?`) cleans up.
+struct Teardown {
+    name: String,
+    net: Option<String>,
+}
+
+impl Drop for Teardown {
+    fn drop(&mut self) {
+        if let Some(net) = &self.net {
+            let _ = container().args(["network", "delete", net]).status();
+        }
+        state::remove(&self.name);
+    }
 }
 
 /// Runs a sandbox until it exits; returns the guest command's exit code.
@@ -196,6 +230,9 @@ pub async fn run(config: &Path, tty: bool, detached: bool) -> Result<i32> {
     if state::list().iter().any(|s| s.name == c.name) {
         bail!("sandbox {} is already running", c.name);
     }
+    // Handlers go in before the first resource exists; the guard cleans up on any later exit.
+    let mut term = Box::pin(shutdown_signal()?);
+    let mut guard = Teardown { name: c.name.clone(), net: None };
     let policy = sandbox_proxy::policy_from_config(&c)?;
     sandbox_proxy::load_or_create_ca(&root.join("ca"))?;
     write_ca_bundle(&root.join("ca"), &sandbox_dir.join("ca"))?;
@@ -215,6 +252,7 @@ pub async fn run(config: &Path, tty: bool, detached: bool) -> Result<i32> {
     if owns_net {
         let st = container().args(["network", "create", "--internal", "--subnet", &subnet(&c.name), &net]).status()?;
         anyhow::ensure!(st.success(), "creating network {net} failed (is `container system start` running?)");
+        guard.net = Some(net.clone());
     }
     if !c.publish.is_empty() {
         crate::gateway::ensure_running();
@@ -247,13 +285,16 @@ pub async fn run(config: &Path, tty: bool, detached: bool) -> Result<i32> {
         started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),
     })?;
 
+    // shortcut: setup steps block, so a signal during them is only noticed here (clone/container children also get terminal signals directly); upgrade by selecting each step against `term`.
+    if tokio::time::timeout(std::time::Duration::ZERO, &mut term).await.is_ok() {
+        bail!("interrupted during setup");
+    }
     let mut child = tokio::process::Command::from(container()).args(&args).spawn().context("running `container` (installed?)")?;
     // `container run -p` doesn't forward on an --internal network, so forward from the host ourselves.
     let fwd = tokio::spawn(forward_ports(c.name.clone(), c.publish.clone()));
-    let term = shutdown_signal()?;
     let status = tokio::select! {
         s = child.wait() => Some(s?),
-        _ = term => None,
+        _ = &mut term => None,
     };
     if status.is_none() {
         let _ = container().args(["stop", &format!("sandbox-{}", c.name)]).status();
@@ -262,10 +303,7 @@ pub async fn run(config: &Path, tty: bool, detached: bool) -> Result<i32> {
     // shortcut: whether `container run --rm` removes the container when this process is SIGKILLed is unverified.
     proxy.abort();
     fwd.abort();
-    if owns_net {
-        let _ = container().args(["network", "delete", &net]).status();
-    }
-    state::remove(&c.name);
+    drop(guard);
     Ok(status.map_or(0, |s| s.code().unwrap_or(1)))
 }
 
@@ -340,8 +378,21 @@ mod tests {
         let out = dry_run(&f, true, true).unwrap();
         fs::remove_file(&f).unwrap();
         let first = out.lines().next().unwrap();
-        assert!(first.starts_with("setsid sandbox run --detached-child -f ") && first.contains("events.log"), "{first}");
+        assert!(first.contains("setsid(2)") && first.contains("run --detached-child -f ") && first.contains("events.log"), "{first}");
         assert!(out.contains("SANDBOX_DETACHED=1") && !out.contains(" -it "), "no tty when detached");
+    }
+
+    #[test]
+    fn teardown_guard_removes_state_file() {
+        let home = std::env::temp_dir().join(format!("sbx-teardown-{}", std::process::id()));
+        std::env::set_var("HOME", &home);
+        let st = State { name: "td".into(), pid: 1, image: "i".into(), proxy: "p".into(), ip: None, ports: vec![], started: 0 };
+        state::write(&st).unwrap();
+        let file = state::dir("td").unwrap().join("state.json");
+        assert!(file.exists());
+        drop(Teardown { name: "td".into(), net: None });
+        assert!(!file.exists());
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]

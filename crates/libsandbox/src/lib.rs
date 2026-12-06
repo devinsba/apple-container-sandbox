@@ -62,23 +62,19 @@ pub extern "C" fn sandbox_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
 }
 
-fn stdin_tty() -> bool {
-    std::io::IsTerminal::is_terminal(&std::io::stdin())
-}
-
 /// Run a sandbox from a sandbox.toml; blocks until it exits and returns the guest's exit code.
 #[no_mangle]
 pub extern "C" fn sandbox_run(config_path: *const c_char) -> c_int {
     guard(-1, || {
         let p = str_arg(config_path)?;
-        block_on(run::run(p.as_ref(), stdin_tty(), false))
+        block_on(run::run(p.as_ref(), run::stdin_tty(), false))
     })
 }
 
 /// The `container` commands `sandbox_run` would execute, as text.
 #[no_mangle]
 pub extern "C" fn sandbox_dry_run(config_path: *const c_char) -> *mut c_char {
-    guard(std::ptr::null_mut(), || out_str(run::dry_run(str_arg(config_path)?.as_ref(), stdin_tty(), false)?))
+    guard(std::ptr::null_mut(), || out_str(run::dry_run(str_arg(config_path)?.as_ref(), run::stdin_tty(), false)?))
 }
 
 /// Validate a config file (parse, merge its template, check credentials/allowlist rules).

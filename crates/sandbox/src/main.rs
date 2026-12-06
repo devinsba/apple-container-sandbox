@@ -51,19 +51,15 @@ enum TemplateCmd {
     List,
 }
 
-fn stdin_tty() -> bool {
-    std::io::IsTerminal::is_terminal(&std::io::stdin())
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match Cmd::parse() {
         Cmd::Run { file, dry_run: true, detach, .. } => {
-            println!("{}", run::dry_run(&file, stdin_tty(), detach)?);
+            println!("{}", run::dry_run(&file, run::stdin_tty(), detach)?);
             Ok(())
         }
         Cmd::Run { file, detach: true, .. } => run::start_detached(&file),
-        Cmd::Run { file, detached_child, .. } => std::process::exit(run::run(&file, !detached_child && stdin_tty(), detached_child).await?),
+        Cmd::Run { file, detached_child, .. } => std::process::exit(run::run(&file, !detached_child && run::stdin_tty(), detached_child).await?),
         Cmd::Ls => {
             for s in state::list() {
                 println!("{}\t{}\tpid {}\t{}", s.name, s.image, s.pid, s.proxy);
