@@ -135,6 +135,21 @@ fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
     })
 }
 
+/// Removes the per-sandbox network and state file on drop, so every exit path (signal, early `?`) cleans up.
+struct Teardown {
+    name: String,
+    net: Option<String>,
+}
+
+impl Drop for Teardown {
+    fn drop(&mut self) {
+        if let Some(net) = &self.net {
+            let _ = container().args(["network", "delete", net]).status();
+        }
+        state::remove(&self.name);
+    }
+}
+
 /// Runs a sandbox until it exits; returns the guest command's exit code.
 /// `tty` gives the guest a terminal; the CLI passes whether its stdin is one.
 pub async fn run(config: &Path, tty: bool) -> Result<i32> {
@@ -144,6 +159,9 @@ pub async fn run(config: &Path, tty: bool) -> Result<i32> {
     if state::list().iter().any(|s| s.name == c.name) {
         bail!("sandbox {} is already running", c.name);
     }
+    // Handlers go in before the first resource exists; the guard cleans up on any later exit.
+    let mut term = Box::pin(shutdown_signal()?);
+    let mut guard = Teardown { name: c.name.clone(), net: None };
     let policy = sandbox_proxy::policy_from_config(&c)?;
     sandbox_proxy::load_or_create_ca(&root.join("ca"))?;
     write_ca_bundle(&root.join("ca"), &sandbox_dir.join("ca"))?;
@@ -163,6 +181,7 @@ pub async fn run(config: &Path, tty: bool) -> Result<i32> {
     if owns_net {
         let st = container().args(["network", "create", "--internal", "--subnet", &subnet(&c.name), &net]).status()?;
         anyhow::ensure!(st.success(), "creating network {net} failed (is `container system start` running?)");
+        guard.net = Some(net.clone());
     }
     if !c.publish.is_empty() {
         crate::gateway::ensure_running();
@@ -195,13 +214,16 @@ pub async fn run(config: &Path, tty: bool) -> Result<i32> {
         started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),
     })?;
 
+    // shortcut: setup steps block, so a signal during them is only noticed here (clone/container children also get terminal signals directly); upgrade by selecting each step against `term`.
+    if tokio::time::timeout(std::time::Duration::ZERO, &mut term).await.is_ok() {
+        bail!("interrupted during setup");
+    }
     let mut child = tokio::process::Command::from(container()).args(&args).spawn().context("running `container` (installed?)")?;
     // `container run -p` doesn't forward on an --internal network, so forward from the host ourselves.
     let fwd = tokio::spawn(forward_ports(c.name.clone(), c.publish.clone()));
-    let term = shutdown_signal()?;
     let status = tokio::select! {
         s = child.wait() => Some(s?),
-        _ = term => None,
+        _ = &mut term => None,
     };
     if status.is_none() {
         let _ = container().args(["stop", &format!("sandbox-{}", c.name)]).status();
@@ -210,10 +232,7 @@ pub async fn run(config: &Path, tty: bool) -> Result<i32> {
     // shortcut: whether `container run --rm` removes the container when this process is SIGKILLed is unverified.
     proxy.abort();
     fwd.abort();
-    if owns_net {
-        let _ = container().args(["network", "delete", &net]).status();
-    }
-    state::remove(&c.name);
+    drop(guard);
     Ok(status.map_or(0, |s| s.code().unwrap_or(1)))
 }
 
@@ -275,6 +294,19 @@ mod tests {
             unsafe { libc::raise(sig) };
             tokio::time::timeout(std::time::Duration::from_secs(2), fut).await.unwrap_or_else(|_| panic!("signal {sig} ignored"));
         }
+    }
+
+    #[test]
+    fn teardown_guard_removes_state_file() {
+        let home = std::env::temp_dir().join(format!("sbx-teardown-{}", std::process::id()));
+        std::env::set_var("HOME", &home);
+        let st = State { name: "td".into(), pid: 1, image: "i".into(), proxy: "p".into(), ip: None, ports: vec![], started: 0 };
+        state::write(&st).unwrap();
+        let file = state::dir("td").unwrap().join("state.json");
+        assert!(file.exists());
+        drop(Teardown { name: "td".into(), net: None });
+        assert!(!file.exists());
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]
