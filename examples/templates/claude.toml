@@ -11,7 +11,7 @@ allow = ["api.anthropic.com"]
 host = "api.anthropic.com"
 header = "authorization"
 prefix = "Bearer "
-source = "env:CLAUDE_CODE_OAUTH_TOKEN"   # or keychain:<service>
+source = "env:CLAUDE_CODE_OAUTH_TOKEN"   # or keychain:<service>, or op://Vault/Item/field (1Password; `op` must be signed in)
 placeholder_env = "CLAUDE_CODE_OAUTH_TOKEN"
 optional = true
 

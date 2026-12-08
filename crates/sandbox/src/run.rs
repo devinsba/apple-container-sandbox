@@ -69,7 +69,7 @@ fn random_token() -> Result<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-pub fn container_args(c: &Config, net: &str, proxy_url: &str, sandbox_dir: &Path, tty: bool, detached: bool) -> Vec<String> {
+pub fn container_args(c: &Config, net: &str, proxy_url: &str, sandbox_dir: &Path, tty: bool, detached: bool, placeholders: &[String]) -> Vec<String> {
     let s = |x: &str| x.to_string();
     let mut a = vec![s("run"), s("--rm"), s("--name"), format!("sandbox-{}", c.name)];
     if tty {
@@ -105,10 +105,8 @@ pub fn container_args(c: &Config, net: &str, proxy_url: &str, sandbox_dir: &Path
         env.push((s(k), s(bundle)));
     }
     env.push((s("NODE_EXTRA_CA_CERTS"), s("/etc/sandbox/ca.crt")));
-    for cr in c.credentials.iter().filter(|cr| sandbox_proxy::credential_active(cr)) {
-        if let Some(v) = &cr.placeholder_env {
-            env.push((v.clone(), s(PLACEHOLDER)));
-        }
+    for v in placeholders {
+        env.push((v.clone(), s(PLACEHOLDER)));
     }
     if detached {
         env.push((s("SANDBOX_DETACHED"), s("1"))); // not a secret
@@ -133,7 +131,9 @@ pub fn dry_run(config: &Path, tty: bool, detach: bool) -> Result<String> {
     } else {
         (tty, String::new())
     };
-    Ok(format!("{pre}container network create --internal --subnet {} {net}\ncontainer {}", subnet(&c.name), container_args(&c, &net, &url, &state::dir(&c.name)?, tty, detach).join(" ")))
+    // Dry run never resolves secrets, so every Credential's placeholder is shown.
+    let ph: Vec<String> = c.credentials.iter().filter_map(|cr| cr.placeholder_env.clone()).collect();
+    Ok(format!("{pre}container network create --internal --subnet {} {net}\ncontainer {}", subnet(&c.name), container_args(&c, &net, &url, &state::dir(&c.name)?, tty, detach, &ph).join(" ")))
 }
 
 /// Whether this process's stdin is a terminal (the CLI and libsandbox both ask this to decide `tty`).
@@ -233,7 +233,7 @@ pub async fn run(config: &Path, tty: bool, detached: bool) -> Result<i32> {
     // Handlers go in before the first resource exists; the guard cleans up on any later exit.
     let mut term = Box::pin(shutdown_signal()?);
     let mut guard = Teardown { name: c.name.clone(), net: None };
-    let policy = sandbox_proxy::policy_from_config(&c)?;
+    let (policy, placeholders) = sandbox_proxy::policy_from_config(&c)?;
     sandbox_proxy::load_or_create_ca(&root.join("ca"))?;
     write_ca_bundle(&root.join("ca"), &sandbox_dir.join("ca"))?;
     for g in &c.persist {
@@ -259,7 +259,7 @@ pub async fn run(config: &Path, tty: bool, detached: bool) -> Result<i32> {
     }
     let gw = gateway(&net)?;
     let proxy_url = format!("http://sandbox:{token}@{gw}:{port}");
-    let args = container_args(&c, &net, &proxy_url, &sandbox_dir, tty, detached);
+    let args = container_args(&c, &net, &proxy_url, &sandbox_dir, tty, detached, &placeholders);
 
     let log = fs::OpenOptions::new().create(true).append(true).open(sandbox_dir.join("events.log"))?;
     let _ = tracing_subscriber::fmt().with_writer(std::sync::Mutex::new(log)).with_ansi(false).try_init(); // a host app may already have a subscriber
@@ -370,9 +370,9 @@ mod tests {
     #[test]
     fn detached_marks_guest_and_dry_run_shows_invocation() {
         let c = Config::parse("name='t'\nimage='node'").unwrap();
-        let a = container_args(&c, "n", "http://p", Path::new("/h"), false, true);
+        let a = container_args(&c, "n", "http://p", Path::new("/h"), false, true, &[]);
         assert!(a.contains(&"SANDBOX_DETACHED=1".to_string()));
-        assert!(!container_args(&c, "n", "http://p", Path::new("/h"), false, false).join(" ").contains("SANDBOX_DETACHED"));
+        assert!(!container_args(&c, "n", "http://p", Path::new("/h"), false, false, &[]).join(" ").contains("SANDBOX_DETACHED"));
         let f = std::env::temp_dir().join(format!("sandbox-dry-{}.toml", std::process::id()));
         fs::write(&f, "name='dry-detached-test'\nimage='node'").unwrap();
         let out = dry_run(&f, true, true).unwrap();
@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn tty_is_explicit() {
         let c = Config::parse("name='t'\nimage='node'").unwrap();
-        let args = |tty| container_args(&c, "n", "http://p", Path::new("/h"), tty, false);
+        let args = |tty| container_args(&c, "n", "http://p", Path::new("/h"), tty, false, &[]);
         assert!(args(true).contains(&"-it".to_string()) && !args(false).contains(&"-it".to_string()));
     }
 
@@ -409,7 +409,7 @@ mod tests {
              [[credentials]]\nhost='api.anthropic.com'\nheader='x-api-key'\nsource='env:SANDBOX_TEST_UNSET'\nplaceholder_env='ANTHROPIC_API_KEY'",
         )
         .unwrap();
-        let a = container_args(&c, "sandbox-t", "http://192.168.64.1:9", Path::new("/h/.sandbox/t"), false, false).join(" ");
+        let a = container_args(&c, "sandbox-t", "http://192.168.64.1:9", Path::new("/h/.sandbox/t"), false, false, &["ANTHROPIC_API_KEY".to_string()]).join(" ");
         assert!(a.contains("ANTHROPIC_API_KEY=sandbox-placeholder") && a.contains("HTTPS_PROXY=http://192.168.64.1:9"));
         assert!(a.ends_with("node claude") && a.contains("/h/.sandbox/t/repos:/work"));
     }
