@@ -69,7 +69,7 @@ fn random_token() -> Result<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-pub fn container_args(c: &Config, net: &str, proxy_url: &str, sandbox_dir: &Path, tty: bool) -> Vec<String> {
+pub fn container_args(c: &Config, net: &str, proxy_url: &str, sandbox_dir: &Path, tty: bool, placeholders: &[String]) -> Vec<String> {
     let s = |x: &str| x.to_string();
     let mut a = vec![s("run"), s("--rm"), s("--name"), format!("sandbox-{}", c.name)];
     if tty {
@@ -105,10 +105,8 @@ pub fn container_args(c: &Config, net: &str, proxy_url: &str, sandbox_dir: &Path
         env.push((s(k), s(bundle)));
     }
     env.push((s("NODE_EXTRA_CA_CERTS"), s("/etc/sandbox/ca.crt")));
-    for cr in c.credentials.iter().filter(|cr| sandbox_proxy::credential_active(cr)) {
-        if let Some(v) = &cr.placeholder_env {
-            env.push((v.clone(), s(PLACEHOLDER)));
-        }
+    for v in placeholders {
+        env.push((v.clone(), s(PLACEHOLDER)));
     }
     for (k, v) in env {
         a.extend([s("-e"), format!("{k}={v}")]);
@@ -123,7 +121,9 @@ pub fn dry_run(config: &Path, tty: bool) -> Result<String> {
     let c = Config::load(config)?;
     let net = c.network.attach.clone().unwrap_or_else(|| format!("sandbox-{}", c.name));
     let url = format!("http://sandbox:{}@<gateway>:<port>", random_token()?);
-    Ok(format!("container network create --internal --subnet {} {net}\ncontainer {}", subnet(&c.name), container_args(&c, &net, &url, &state::dir(&c.name)?, tty).join(" ")))
+    // Dry run never resolves secrets, so every Credential's placeholder is shown.
+    let ph: Vec<String> = c.credentials.iter().filter_map(|cr| cr.placeholder_env.clone()).collect();
+    Ok(format!("container network create --internal --subnet {} {net}\ncontainer {}", subnet(&c.name), container_args(&c, &net, &url, &state::dir(&c.name)?, tty, &ph).join(" ")))
 }
 
 /// Resolves on the first of SIGTERM (`sandbox stop`), SIGHUP (terminal closed) or SIGINT (Ctrl-C).
@@ -162,7 +162,7 @@ pub async fn run(config: &Path, tty: bool) -> Result<i32> {
     // Handlers go in before the first resource exists; the guard cleans up on any later exit.
     let mut term = Box::pin(shutdown_signal()?);
     let mut guard = Teardown { name: c.name.clone(), net: None };
-    let policy = sandbox_proxy::policy_from_config(&c)?;
+    let (policy, placeholders) = sandbox_proxy::policy_from_config(&c)?;
     sandbox_proxy::load_or_create_ca(&root.join("ca"))?;
     write_ca_bundle(&root.join("ca"), &sandbox_dir.join("ca"))?;
     for g in &c.persist {
@@ -188,7 +188,7 @@ pub async fn run(config: &Path, tty: bool) -> Result<i32> {
     }
     let gw = gateway(&net)?;
     let proxy_url = format!("http://sandbox:{token}@{gw}:{port}");
-    let args = container_args(&c, &net, &proxy_url, &sandbox_dir, tty);
+    let args = container_args(&c, &net, &proxy_url, &sandbox_dir, tty, &placeholders);
 
     let log = fs::OpenOptions::new().create(true).append(true).open(sandbox_dir.join("events.log"))?;
     let _ = tracing_subscriber::fmt().with_writer(std::sync::Mutex::new(log)).with_ansi(false).try_init(); // a host app may already have a subscriber
@@ -323,7 +323,7 @@ mod tests {
              [[credentials]]\nhost='api.anthropic.com'\nheader='x-api-key'\nsource='env:SANDBOX_TEST_UNSET'\nplaceholder_env='ANTHROPIC_API_KEY'",
         )
         .unwrap();
-        let a = container_args(&c, "sandbox-t", "http://192.168.64.1:9", Path::new("/h/.sandbox/t"), false).join(" ");
+        let a = container_args(&c, "sandbox-t", "http://192.168.64.1:9", Path::new("/h/.sandbox/t"), false, &["ANTHROPIC_API_KEY".to_string()]).join(" ");
         assert!(a.contains("ANTHROPIC_API_KEY=sandbox-placeholder") && a.contains("HTTPS_PROXY=http://192.168.64.1:9"));
         assert!(a.ends_with("node claude") && a.contains("/h/.sandbox/t/repos:/work"));
     }
