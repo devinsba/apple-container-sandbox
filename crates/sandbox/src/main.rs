@@ -12,6 +12,12 @@ enum Cmd {
         /// Print the `container` command instead of running it.
         #[arg(long)]
         dry_run: bool,
+        /// Run in the background (own session, no tty, output in the sandbox's events.log) and return once it is up.
+        #[arg(short, long)]
+        detach: bool,
+        /// Internal: the re-exec'd child of `--detach`.
+        #[arg(long, hide = true)]
+        detached_child: bool,
     },
     /// List running sandboxes.
     Ls,
@@ -45,18 +51,15 @@ enum TemplateCmd {
     List,
 }
 
-fn stdin_tty() -> bool {
-    std::io::IsTerminal::is_terminal(&std::io::stdin())
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match Cmd::parse() {
-        Cmd::Run { file, dry_run: true } => {
-            println!("{}", run::dry_run(&file, stdin_tty())?);
+        Cmd::Run { file, dry_run: true, detach, .. } => {
+            println!("{}", run::dry_run(&file, run::stdin_tty(), detach)?);
             Ok(())
         }
-        Cmd::Run { file, .. } => std::process::exit(run::run(&file, stdin_tty()).await?),
+        Cmd::Run { file, detach: true, .. } => run::start_detached(&file),
+        Cmd::Run { file, detached_child, .. } => std::process::exit(run::run(&file, !detached_child && run::stdin_tty(), detached_child).await?),
         Cmd::Ls => {
             for s in state::list() {
                 println!("{}\t{}\tpid {}\t{}", s.name, s.image, s.pid, s.proxy);

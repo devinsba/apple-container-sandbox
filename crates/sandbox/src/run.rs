@@ -69,7 +69,7 @@ fn random_token() -> Result<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-pub fn container_args(c: &Config, net: &str, proxy_url: &str, sandbox_dir: &Path, tty: bool, placeholders: &[String]) -> Vec<String> {
+pub fn container_args(c: &Config, net: &str, proxy_url: &str, sandbox_dir: &Path, tty: bool, detached: bool, placeholders: &[String]) -> Vec<String> {
     let s = |x: &str| x.to_string();
     let mut a = vec![s("run"), s("--rm"), s("--name"), format!("sandbox-{}", c.name)];
     if tty {
@@ -108,6 +108,9 @@ pub fn container_args(c: &Config, net: &str, proxy_url: &str, sandbox_dir: &Path
     for v in placeholders {
         env.push((v.clone(), s(PLACEHOLDER)));
     }
+    if detached {
+        env.push((s("SANDBOX_DETACHED"), s("1"))); // not a secret
+    }
     for (k, v) in env {
         a.extend([s("-e"), format!("{k}={v}")]);
     }
@@ -117,13 +120,80 @@ pub fn container_args(c: &Config, net: &str, proxy_url: &str, sandbox_dir: &Path
 }
 
 /// The `container` commands `run` would execute (placeholders for the gateway address and token).
-pub fn dry_run(config: &Path, tty: bool) -> Result<String> {
+pub fn dry_run(config: &Path, tty: bool, detach: bool) -> Result<String> {
     let c = Config::load(config)?;
     let net = c.network.attach.clone().unwrap_or_else(|| format!("sandbox-{}", c.name));
     let url = format!("http://sandbox:{}@<gateway>:<port>", random_token()?);
+    let (tty, pre) = if detach {
+        let log = state::dir(&c.name)?.join("events.log");
+        let (exe, args) = detached_command(config);
+        (false, format!("# re-execs (new session via setsid(2), stdin /dev/null, stdout+stderr appended to {}): {} {}\n", log.display(), exe.display(), args.join(" ")))
+    } else {
+        (tty, String::new())
+    };
     // Dry run never resolves secrets, so every Credential's placeholder is shown.
     let ph: Vec<String> = c.credentials.iter().filter_map(|cr| cr.placeholder_env.clone()).collect();
-    Ok(format!("container network create --internal --subnet {} {net}\ncontainer {}", subnet(&c.name), container_args(&c, &net, &url, &state::dir(&c.name)?, tty, &ph).join(" ")))
+    Ok(format!("{pre}container network create --internal --subnet {} {net}\ncontainer {}", subnet(&c.name), container_args(&c, &net, &url, &state::dir(&c.name)?, tty, detach, &ph).join(" ")))
+}
+
+/// Whether this process's stdin is a terminal (the CLI and libsandbox both ask this to decide `tty`).
+pub fn stdin_tty() -> bool {
+    std::io::IsTerminal::is_terminal(&std::io::stdin())
+}
+
+fn abs(p: &Path) -> std::path::PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// The command a detached launch re-execs: the foreground `run`, told it is detached.
+fn detached_command(config: &Path) -> (std::path::PathBuf, Vec<String>) {
+    // A host app isn't the `sandbox` binary, so fall back to PATH then.
+    let exe = std::env::current_exe().ok().filter(|e| e.file_name().is_some_and(|n| n == "sandbox")).unwrap_or_else(|| "sandbox".into());
+    (exe, ["run", "--detached-child", "-f"].iter().map(|x| x.to_string()).chain([abs(config).display().to_string()]).collect())
+}
+
+/// Re-execs `sandbox run` under setsid with no tty and stdio in the sandbox's log file
+/// (events.log), and returns once it shows up in `sandbox ls`. The child outlives the caller.
+pub fn start_detached(config: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let c = Config::load(config)?;
+    if state::list().iter().any(|s| s.name == c.name) {
+        bail!("sandbox {} is already running", c.name);
+    }
+    let dir = state::dir(&c.name)?;
+    fs::create_dir_all(&dir)?;
+    let logpath = dir.join("events.log");
+    let log = fs::OpenOptions::new().create(true).append(true).open(&logpath)?;
+    let (exe, args) = detached_command(config);
+    let mut cmd = Command::new(exe);
+    cmd.args(&args).stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    // SAFETY: setsid is async-signal-safe; it drops the controlling terminal and process group.
+    unsafe { cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+    let mut child = cmd.spawn().context("starting detached `sandbox run`")?;
+    // shortcut: fixed 120s wait (clones and image pulls count); raise if slow starts are common.
+    for _ in 0..600 {
+        if state::list().iter().any(|s| s.name == c.name) {
+            return Ok(());
+        }
+        if let Some(st) = child.try_wait()? {
+            bail!("sandbox {} exited during start ({st}); see {}", c.name, logpath.display());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    // SIGTERM lets the child tear down its network and state; SIGKILL only if it doesn't within ~10s.
+    // SAFETY: plain kill(2) on our own child's pid.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    for _ in 0..50 {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    if child.try_wait()?.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    bail!("sandbox {} did not start within 120s (stopped it); see {}", c.name, logpath.display())
 }
 
 /// Resolves on the first of SIGTERM (`sandbox stop`), SIGHUP (terminal closed) or SIGINT (Ctrl-C).
@@ -152,7 +222,8 @@ impl Drop for Teardown {
 
 /// Runs a sandbox until it exits; returns the guest command's exit code.
 /// `tty` gives the guest a terminal; the CLI passes whether its stdin is one.
-pub async fn run(config: &Path, tty: bool) -> Result<i32> {
+/// `detached` is set by the process `start_detached` re-execs; the guest sees SANDBOX_DETACHED=1.
+pub async fn run(config: &Path, tty: bool, detached: bool) -> Result<i32> {
     let c = Config::load(config)?;
     let sandbox_dir = state::dir(&c.name)?;
     let root = state::root()?;
@@ -188,7 +259,7 @@ pub async fn run(config: &Path, tty: bool) -> Result<i32> {
     }
     let gw = gateway(&net)?;
     let proxy_url = format!("http://sandbox:{token}@{gw}:{port}");
-    let args = container_args(&c, &net, &proxy_url, &sandbox_dir, tty, &placeholders);
+    let args = container_args(&c, &net, &proxy_url, &sandbox_dir, tty, detached, &placeholders);
 
     let log = fs::OpenOptions::new().create(true).append(true).open(sandbox_dir.join("events.log"))?;
     let _ = tracing_subscriber::fmt().with_writer(std::sync::Mutex::new(log)).with_ansi(false).try_init(); // a host app may already have a subscriber
@@ -297,6 +368,21 @@ mod tests {
     }
 
     #[test]
+    fn detached_marks_guest_and_dry_run_shows_invocation() {
+        let c = Config::parse("name='t'\nimage='node'").unwrap();
+        let a = container_args(&c, "n", "http://p", Path::new("/h"), false, true, &[]);
+        assert!(a.contains(&"SANDBOX_DETACHED=1".to_string()));
+        assert!(!container_args(&c, "n", "http://p", Path::new("/h"), false, false, &[]).join(" ").contains("SANDBOX_DETACHED"));
+        let f = std::env::temp_dir().join(format!("sandbox-dry-{}.toml", std::process::id()));
+        fs::write(&f, "name='dry-detached-test'\nimage='node'").unwrap();
+        let out = dry_run(&f, true, true).unwrap();
+        fs::remove_file(&f).unwrap();
+        let first = out.lines().next().unwrap();
+        assert!(first.contains("setsid(2)") && first.contains("run --detached-child -f ") && first.contains("events.log"), "{first}");
+        assert!(out.contains("SANDBOX_DETACHED=1") && !out.contains(" -it "), "no tty when detached");
+    }
+
+    #[test]
     fn teardown_guard_removes_state_file() {
         let home = std::env::temp_dir().join(format!("sbx-teardown-{}", std::process::id()));
         std::env::set_var("HOME", &home);
@@ -312,7 +398,7 @@ mod tests {
     #[test]
     fn tty_is_explicit() {
         let c = Config::parse("name='t'\nimage='node'").unwrap();
-        let args = |tty| container_args(&c, "n", "http://p", Path::new("/h"), tty, &[]);
+        let args = |tty| container_args(&c, "n", "http://p", Path::new("/h"), tty, false, &[]);
         assert!(args(true).contains(&"-it".to_string()) && !args(false).contains(&"-it".to_string()));
     }
 
@@ -323,7 +409,7 @@ mod tests {
              [[credentials]]\nhost='api.anthropic.com'\nheader='x-api-key'\nsource='env:SANDBOX_TEST_UNSET'\nplaceholder_env='ANTHROPIC_API_KEY'",
         )
         .unwrap();
-        let a = container_args(&c, "sandbox-t", "http://192.168.64.1:9", Path::new("/h/.sandbox/t"), false, &["ANTHROPIC_API_KEY".to_string()]).join(" ");
+        let a = container_args(&c, "sandbox-t", "http://192.168.64.1:9", Path::new("/h/.sandbox/t"), false, false, &["ANTHROPIC_API_KEY".to_string()]).join(" ");
         assert!(a.contains("ANTHROPIC_API_KEY=sandbox-placeholder") && a.contains("HTTPS_PROXY=http://192.168.64.1:9"));
         assert!(a.ends_with("node claude") && a.contains("/h/.sandbox/t/repos:/work"));
     }
