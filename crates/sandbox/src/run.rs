@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn tty_is_explicit() {
         let c = Config::parse("name='t'\nimage='node'").unwrap();
-        let args = |tty| container_args(&c, "n", "http://p", Path::new("/h"), tty);
+        let args = |tty| container_args(&c, "n", "http://p", Path::new("/h"), tty, &[]);
         assert!(args(true).contains(&"-it".to_string()) && !args(false).contains(&"-it".to_string()));
     }
 
