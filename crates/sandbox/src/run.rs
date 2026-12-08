@@ -117,24 +117,51 @@ pub fn container_args(c: &Config, net: &str, proxy_url: &str, sandbox_dir: &Path
 }
 
 /// The `container` commands `run` would execute (placeholders for the gateway address and token).
-pub fn dry_run(config: &Path) -> Result<String> {
+pub fn dry_run(config: &Path, tty: bool) -> Result<String> {
     let c = Config::load(config)?;
     let net = c.network.attach.clone().unwrap_or_else(|| format!("sandbox-{}", c.name));
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let url = format!("http://sandbox:{}@<gateway>:<port>", random_token()?);
     // Dry run never resolves secrets, so every Credential's placeholder is shown.
     let ph: Vec<String> = c.credentials.iter().filter_map(|cr| cr.placeholder_env.clone()).collect();
     Ok(format!("container network create --internal --subnet {} {net}\ncontainer {}", subnet(&c.name), container_args(&c, &net, &url, &state::dir(&c.name)?, tty, &ph).join(" ")))
 }
 
+/// Resolves on the first of SIGTERM (`sandbox stop`), SIGHUP (terminal closed) or SIGINT (Ctrl-C).
+fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (mut a, mut b, mut c) = (signal(SignalKind::terminate())?, signal(SignalKind::hangup())?, signal(SignalKind::interrupt())?);
+    Ok(async move {
+        tokio::select! { _ = a.recv() => {}, _ = b.recv() => {}, _ = c.recv() => {} }
+    })
+}
+
+/// Removes the per-sandbox network and state file on drop, so every exit path (signal, early `?`) cleans up.
+struct Teardown {
+    name: String,
+    net: Option<String>,
+}
+
+impl Drop for Teardown {
+    fn drop(&mut self) {
+        if let Some(net) = &self.net {
+            let _ = container().args(["network", "delete", net]).status();
+        }
+        state::remove(&self.name);
+    }
+}
+
 /// Runs a sandbox until it exits; returns the guest command's exit code.
-pub async fn run(config: &Path) -> Result<i32> {
+/// `tty` gives the guest a terminal; the CLI passes whether its stdin is one.
+pub async fn run(config: &Path, tty: bool) -> Result<i32> {
     let c = Config::load(config)?;
     let sandbox_dir = state::dir(&c.name)?;
     let root = state::root()?;
     if state::list().iter().any(|s| s.name == c.name) {
         bail!("sandbox {} is already running", c.name);
     }
+    // Handlers go in before the first resource exists; the guard cleans up on any later exit.
+    let mut term = Box::pin(shutdown_signal()?);
+    let mut guard = Teardown { name: c.name.clone(), net: None };
     let (policy, placeholders) = sandbox_proxy::policy_from_config(&c)?;
     sandbox_proxy::load_or_create_ca(&root.join("ca"))?;
     write_ca_bundle(&root.join("ca"), &sandbox_dir.join("ca"))?;
@@ -148,13 +175,13 @@ pub async fn run(config: &Path) -> Result<i32> {
     let net = c.network.attach.clone().unwrap_or_else(|| format!("sandbox-{}", c.name));
     let owns_net = c.network.attach.is_none();
     let token = random_token()?;
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     // The bridge only exists while a container runs on the network, so the port is
     // fixed up front and the proxy binds once the VM is up.
     let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     if owns_net {
         let st = container().args(["network", "create", "--internal", "--subnet", &subnet(&c.name), &net]).status()?;
         anyhow::ensure!(st.success(), "creating network {net} failed (is `container system start` running?)");
+        guard.net = Some(net.clone());
     }
     if !c.publish.is_empty() {
         crate::gateway::ensure_running();
@@ -187,24 +214,25 @@ pub async fn run(config: &Path) -> Result<i32> {
         started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),
     })?;
 
+    // shortcut: setup steps block, so a signal during them is only noticed here (clone/container children also get terminal signals directly); upgrade by selecting each step against `term`.
+    if tokio::time::timeout(std::time::Duration::ZERO, &mut term).await.is_ok() {
+        bail!("interrupted during setup");
+    }
     let mut child = tokio::process::Command::from(container()).args(&args).spawn().context("running `container` (installed?)")?;
     // `container run -p` doesn't forward on an --internal network, so forward from the host ourselves.
     let fwd = tokio::spawn(forward_ports(c.name.clone(), c.publish.clone()));
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let status = tokio::select! {
         s = child.wait() => Some(s?),
-        _ = term.recv() => None,
+        _ = &mut term => None,
     };
     if status.is_none() {
         let _ = container().args(["stop", &format!("sandbox-{}", c.name)]).status();
         let _ = child.wait().await;
     }
+    // shortcut: whether `container run --rm` removes the container when this process is SIGKILLed is unverified.
     proxy.abort();
     fwd.abort();
-    if owns_net {
-        let _ = container().args(["network", "delete", &net]).status();
-    }
-    state::remove(&c.name);
+    drop(guard);
     Ok(status.map_or(0, |s| s.code().unwrap_or(1)))
 }
 
@@ -257,6 +285,36 @@ pub fn template_list() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sighup_sigint_and_sigterm_trigger_teardown() {
+        for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+            let fut = shutdown_signal().unwrap();
+            // SAFETY: the handler is installed, so the signal is delivered to it instead of killing the test.
+            unsafe { libc::raise(sig) };
+            tokio::time::timeout(std::time::Duration::from_secs(2), fut).await.unwrap_or_else(|_| panic!("signal {sig} ignored"));
+        }
+    }
+
+    #[test]
+    fn teardown_guard_removes_state_file() {
+        let home = std::env::temp_dir().join(format!("sbx-teardown-{}", std::process::id()));
+        std::env::set_var("HOME", &home);
+        let st = State { name: "td".into(), pid: 1, image: "i".into(), proxy: "p".into(), ip: None, ports: vec![], started: 0 };
+        state::write(&st).unwrap();
+        let file = state::dir("td").unwrap().join("state.json");
+        assert!(file.exists());
+        drop(Teardown { name: "td".into(), net: None });
+        assert!(!file.exists());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn tty_is_explicit() {
+        let c = Config::parse("name='t'\nimage='node'").unwrap();
+        let args = |tty| container_args(&c, "n", "http://p", Path::new("/h"), tty, &[]);
+        assert!(args(true).contains(&"-it".to_string()) && !args(false).contains(&"-it".to_string()));
+    }
 
     #[test]
     fn args_have_proxy_placeholder_and_no_real_secret() {
